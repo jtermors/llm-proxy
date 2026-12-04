@@ -3,10 +3,18 @@ import type { LogLevel } from './types';
 
 export const ONEMIN_BASE_URL = 'https://api.1min.ai/openai/v1';
 
-export const DEFAULT_ALLOWLIST = 'glm-5-3-flash,deepseek-chat,deepseek-coder,qwen-turbo,qwen-plus';
+/** Conservative model-ID syntax check; real availability is verified against GET /models at runtime. */
+const MODEL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+const MIN_TOKEN_LENGTH = 32;
 
 export interface Config {
   port: number;
+  /** Bind address. Defaults to loopback so the proxy is not exposed by accident. */
+  host: string;
+  /** Shared secret clients must send as "Authorization: Bearer <token>" on /v1/*. */
+  proxyAuthToken: string;
+  /** Sort by price only when the admin opts in AND every available model carries a price. */
+  priceSort: boolean;
   onemin: { apiKey: string; baseUrl: string };
   routellm: { enabled: boolean; apiKey?: string; baseUrl?: string; model?: string };
   modelAllowlist: string[];
@@ -100,11 +108,26 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     routellm.model = model;
   }
 
-  const allowlist = (env.MODEL_ALLOWLIST ?? DEFAULT_ALLOWLIST)
+  // No built-in default: model IDs must come from the admin after checking `npm run models`.
+  const allowlist = (env.MODEL_ALLOWLIST ?? '')
     .split(',')
     .map((s) => s.trim())
     .filter((s, i, arr) => s.length > 0 && arr.indexOf(s) === i);
-  if (allowlist.length === 0) problems.push('MODEL_ALLOWLIST is leeg');
+  if (allowlist.length === 0) {
+    problems.push("MODEL_ALLOWLIST ontbreekt of is leeg (vereist). Draai 'npm run models' om de echte ID's bij 1min.ai te zien");
+  }
+  const badIds = allowlist.filter((id) => !MODEL_ID_PATTERN.test(id));
+  if (badIds.length > 0) problems.push(`MODEL_ALLOWLIST bevat ongeldige model-ID's: ${badIds.join(', ')}`);
+
+  const proxyAuthToken = env.PROXY_AUTH_TOKEN?.trim() ?? '';
+  if (!proxyAuthToken) problems.push('PROXY_AUTH_TOKEN ontbreekt (vereist; clients sturen dit als Bearer-token)');
+  else if (PLACEHOLDER_PATTERN.test(proxyAuthToken)) problems.push('PROXY_AUTH_TOKEN bevat nog de voorbeeldwaarde');
+  else if (proxyAuthToken.length < MIN_TOKEN_LENGTH) problems.push(`PROXY_AUTH_TOKEN moet minimaal ${MIN_TOKEN_LENGTH} tekens zijn`);
+  else if (proxyAuthToken === oneminKey || proxyAuthToken === env.ROUTELLM_API_KEY?.trim()) {
+    problems.push('PROXY_AUTH_TOKEN mag niet gelijk zijn aan een provider-API-sleutel');
+  }
+
+  const host = env.HOST?.trim() || '127.0.0.1';
 
   const logLevel = (env.LOG_LEVEL?.trim().toLowerCase() || 'info') as LogLevel;
   if (!LOG_LEVELS.includes(logLevel)) problems.push(`LOG_LEVEL moet een van ${LOG_LEVELS.join(', ')} zijn`);
@@ -123,6 +146,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 
   const config: Config = {
     port: parseIntInRange('PORT', env.PORT, 3000, 1, 65535, problems),
+    host,
+    proxyAuthToken,
+    priceSort: bool('PRICE_SORT', false),
     onemin: { apiKey: oneminKey, baseUrl: ONEMIN_BASE_URL },
     routellm,
     modelAllowlist: allowlist,

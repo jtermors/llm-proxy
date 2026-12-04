@@ -16,7 +16,7 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  const logger = createLogger(config.logLevel, [config.onemin.apiKey, config.routellm.apiKey]);
+  const logger = createLogger(config.logLevel, [config.onemin.apiKey, config.routellm.apiKey, config.proxyAuthToken]);
   const resolver = new ModelResolver(config, logger);
   const primary = createOneMinProvider(config);
   const fallback = createRouteLlmProvider(config);
@@ -36,7 +36,13 @@ async function main(): Promise<void> {
   }
 
   const app = createApp({ config, logger, resolver, primary, fallback });
-  const server = app.listen(config.port, () => logger.info('LLM-router gestart', { port: config.port, fallback_enabled: !!fallback }));
+  const loopback = ['127.0.0.1', '::1', 'localhost'].includes(config.host);
+  if (!loopback) {
+    logger.warn('Router luistert op een niet-lokaal adres. Zet hem alleen achter een eigen beveiligde laag (TLS/firewall); stel hem niet publiek open.', { host: config.host });
+  }
+  const server = app.listen(config.port, config.host, () =>
+    logger.info('LLM-router gestart', { host: config.host, port: config.port, fallback_enabled: !!fallback, price_sort: config.priceSort }),
+  );
   server.requestTimeout = config.requestTimeoutMs * 2 + 5_000;
 
   const shutdown = (signal: string): void => {

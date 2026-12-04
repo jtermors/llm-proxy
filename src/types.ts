@@ -56,7 +56,12 @@ export interface ResolvedModel {
 export interface ResolvedModels {
   models: ResolvedModel[];
   defaultModel: string | undefined;
+  /** True only when models were actually ordered by price (PRICE_SORT on + every model priced). */
   pricingUsed: boolean;
+  /** How the order was determined, for logs and /v1/models. */
+  ordering: 'price' | 'allowlist';
+  /** Why price sorting was not applied (if requested but impossible). */
+  pricingNote?: string;
   missingFromApi: string[];
   fetchedAt: number;
 }

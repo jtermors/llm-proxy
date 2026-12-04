@@ -2,6 +2,7 @@
 import { ConfigError, loadConfig } from '../src/config';
 import { createLogger } from '../src/logger';
 import { ModelResolver, extractInputCost, resolveModels } from '../src/modelResolver';
+import { buildReport } from '../src/listModels';
 import { ONEMIN, json, mockFetch, testConfig } from './helpers';
 
 const silent = createLogger('silent');
@@ -22,19 +23,48 @@ describe('resolveModels (scenario 9)', () => {
     expect(r.models.map((m) => m.id)).toEqual(['deepseek-chat', 'qwen-turbo', 'qwen-plus']);
   });
 
-  test('met prijsinformatie wordt oplopend op inputprijs gesorteerd; zonder prijs achteraan', () => {
-    const r = resolveModels(
-      [
-        { id: 'deepseek-chat', pricing: { prompt: '0.0000003', completion: '0.000001' } },
-        { id: 'qwen-plus', input_cost_per_token: 0.0000001 },
-        { id: 'glm-5-3-flash' },
-        { id: 'qwen-turbo', pricing: { input: 0.0000002 } },
-      ],
-      allowlist,
-    );
+  const fullyPriced = [
+    { id: 'deepseek-chat', pricing: { prompt: '0.0000003', completion: '0.000001' } },
+    { id: 'qwen-plus', input_cost_per_token: 0.0000001 },
+    { id: 'glm-5-3-flash', price: 0.0000004 },
+    { id: 'qwen-turbo', pricing: { input: 0.0000002 } },
+  ];
+
+  test('prijsvelden aanwezig maar PRICE_SORT uit → allowlist-volgorde (geen claim "goedkoopste")', () => {
+    const r = resolveModels(fullyPriced, allowlist);
+    expect(r.pricingUsed).toBe(false);
+    expect(r.ordering).toBe('allowlist');
+    expect(r.models.map((m) => m.id)).toEqual(allowlist);
+  });
+
+  test('PRICE_SORT aan en elk model heeft een prijs → oplopend op inputprijs', () => {
+    const r = resolveModels(fullyPriced, allowlist, undefined, 0, true);
     expect(r.pricingUsed).toBe(true);
+    expect(r.ordering).toBe('price');
     expect(r.models.map((m) => m.id)).toEqual(['qwen-plus', 'qwen-turbo', 'deepseek-chat', 'glm-5-3-flash']);
     expect(r.defaultModel).toBe('qwen-plus');
+  });
+
+  test('PRICE_SORT aan maar onvolledige prijzen → allowlist-volgorde met waarschuwing', () => {
+    const partial = [{ id: 'deepseek-chat', price: 5 }, { id: 'qwen-plus' }];
+    const r = resolveModels(partial, allowlist, undefined, 0, true);
+    expect(r.pricingUsed).toBe(false);
+    expect(r.models.map((m) => m.id)).toEqual(['deepseek-chat', 'qwen-plus']);
+    expect(r.pricingNote).toMatch(/1\/2/);
+  });
+
+  test('PRICE_SORT aan zonder enige prijsvelden → allowlist-volgorde met waarschuwing', () => {
+    const r = resolveModels([{ id: 'qwen-plus' }, { id: 'deepseek-chat' }], allowlist, undefined, 0, true);
+    expect(r.ordering).toBe('allowlist');
+    expect(r.models.map((m) => m.id)).toEqual(['deepseek-chat', 'qwen-plus']);
+    expect(r.pricingNote).toMatch(/geen prijsvelden/);
+  });
+
+  test('een ID dat niet in /models staat wordt nooit gebruikt, ook niet als standaard', () => {
+    const r = resolveModels([{ id: 'qwen-plus' }], ['deepseek-chat', 'qwen-plus'], 'deepseek-chat');
+    expect(r.models.map((m) => m.id)).toEqual(['qwen-plus']);
+    expect(r.defaultModel).toBe('qwen-plus');
+    expect(r.missingFromApi).toEqual(['deepseek-chat']);
   });
 
   test('DEFAULT_MODEL voorkeur wordt gebruikt als het beschikbaar is, anders eerste model', () => {
@@ -110,21 +140,59 @@ describe('loadConfig', () => {
     ).toThrow(ConfigError);
   });
 
+  const BASE = {
+    ONEMIN_API_KEY: 'real-looking-key-123',
+    PROXY_AUTH_TOKEN: 'proxy-token-0123456789abcdef0123456789',
+    MODEL_ALLOWLIST: 'some-model-id',
+  };
+
   test('standaardwaarden', () => {
-    const c = loadConfig({ ONEMIN_API_KEY: 'real-looking-key-123' });
+    const c = loadConfig(BASE);
     expect(c.maxOutputTokens).toBe(2048);
     expect(c.modelCacheTtlSeconds).toBe(300);
     expect(c.maxRequestBodyBytes).toBe(65536);
     expect(c.port).toBe(3000);
+    expect(c.host).toBe('127.0.0.1');
+    expect(c.priceSort).toBe(false);
     expect(c.routellm.enabled).toBe(false);
-    expect(c.modelAllowlist).toEqual(['glm-5-3-flash', 'deepseek-chat', 'deepseek-coder', 'qwen-turbo', 'qwen-plus']);
+    expect(c.modelAllowlist).toEqual(['some-model-id']);
+  });
+
+  test('geen ingebouwde standaard-allowlist: MODEL_ALLOWLIST is verplicht', () => {
+    const { MODEL_ALLOWLIST: _omit, ...rest } = BASE;
+    expect(() => loadConfig(rest)).toThrow(/MODEL_ALLOWLIST ontbreekt/);
+    expect(() => loadConfig({ ...BASE, MODEL_ALLOWLIST: ' , ' })).toThrow(/MODEL_ALLOWLIST ontbreekt/);
+  });
+
+  test('ongeldige model-ID-syntaxis wordt geweigerd', () => {
+    expect(() => loadConfig({ ...BASE, MODEL_ALLOWLIST: 'ok-model,bad id;rm' })).toThrow(/ongeldige model-ID/);
+  });
+
+  test('PROXY_AUTH_TOKEN verplicht, minimaal 32 tekens, geen voorbeeldwaarde, niet gelijk aan providersleutel', () => {
+    const { PROXY_AUTH_TOKEN: _omit, ...rest } = BASE;
+    expect(() => loadConfig(rest)).toThrow(/PROXY_AUTH_TOKEN ontbreekt/);
+    expect(() => loadConfig({ ...BASE, PROXY_AUTH_TOKEN: 'kort' })).toThrow(/minimaal 32/);
+    expect(() => loadConfig({ ...BASE, PROXY_AUTH_TOKEN: 'your_proxy_token_here_aaaaaaaaaaaaaaaaaaaa' })).toThrow(/voorbeeldwaarde/);
+    const same = 'identical-key-0123456789abcdef0123456789';
+    expect(() => loadConfig({ ...BASE, ONEMIN_API_KEY: same, PROXY_AUTH_TOKEN: same })).toThrow(/niet gelijk/);
   });
 
   test('FALLBACK_ENABLED is een alias voor ROUTELLM_ENABLED; http-URL geweigerd', () => {
-    expect(() => loadConfig({ ONEMIN_API_KEY: 'real-looking-key-123', FALLBACK_ENABLED: 'true' })).toThrow(/ROUTELLM_API_KEY/);
+    expect(() => loadConfig({ ...BASE, FALLBACK_ENABLED: 'true' })).toThrow(/ROUTELLM_API_KEY/);
     expect(() =>
-      loadConfig({ ONEMIN_API_KEY: 'k-123456789', ROUTELLM_ENABLED: 'true', ROUTELLM_API_KEY: 'abc-123456', ROUTELLM_BASE_URL: 'http://x.example/v1', ROUTELLM_MODEL: 'm' }),
+      loadConfig({ ...BASE, ROUTELLM_ENABLED: 'true', ROUTELLM_API_KEY: 'abc-123456', ROUTELLM_BASE_URL: 'http://x.example/v1', ROUTELLM_MODEL: 'm' }),
     ).toThrow(/https/);
+  });
+});
+
+describe('buildReport (npm run models)', () => {
+  test('toont echte ID\'s, prijsvelden en allowlist-vergelijking', () => {
+    const r = buildReport([{ id: 'b-model' }, { id: 'a-model', pricing: { input: 1 } }, { foo: 1 }], ['a-model', 'guessed-id']);
+    expect(r.total).toBe(2);
+    expect(r.models.map((m) => m.id)).toEqual(['a-model', 'b-model']);
+    expect(r.models[0]?.price_fields).toEqual(['pricing']);
+    expect(r.any_pricing).toBe(true);
+    expect(r.allowlist_check).toEqual({ usable: ['a-model'], not_found: ['guessed-id'] });
   });
 });
 

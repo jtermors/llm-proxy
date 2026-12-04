@@ -19,7 +19,10 @@ Client → Express (/v1/chat/completions)
 - **Geen** fallback bij: 400, 401, 403, 422, andere 4xx, 500, time-outs (het verzoek is mogelijk al verwerkt en gefactureerd), netwerkfouten, ongeldige 2xx-antwoorden en onvolledige streams.
 - Alleen de velden uit een vaste lijst gaan door naar de provider: `model, messages, max_tokens, temperature, top_p, stop, presence_penalty, frequency_penalty, user`. `n` > 1 wordt geweigerd.
 - API-sleutels komen alleen uit omgevingsvariabelen, nooit uit het verzoek van de client.
-- Er is geen authenticatie: zet de proxy achter je eigen auth-laag of gebruik hem alleen server-to-server.
+- **Toegang:** alle `/v1/*`-endpoints vereisen `Authorization: Bearer <PROXY_AUTH_TOKEN>` (vergelijking in constante tijd). Alleen `GET /health` is open.
+- **Bereikbaarheid:** de server luistert standaard alleen op `127.0.0.1`. Het token is één gedeeld geheim, geen gebruikersbeheer en geen TLS. **Stel de proxy niet publiek open.** Wil je hem extern bereikbaar maken, zet er dan een eigen beveiligde laag voor (reverse proxy met TLS, firewall/VPN).
+- **Modelkeuze:** er is **geen ingebouwde lijst** met model-ID's. Jij stelt `MODEL_ALLOWLIST` in op basis van `npm run models`. Een model wordt alleen gebruikt als het zowel in de allowlist staat als in de actuele `GET /models` van 1min.ai.
+- **Volgorde ≠ prijs:** standaard bepaalt de volgorde van de allowlist welk model eerst komt. Dat is **jouw prioriteit en niet automatisch de goedkoopste**. Sorteren op prijs gebeurt alleen met `PRICE_SORT=true`, en alleen als **elk** beschikbaar model een prijsveld in `/models` heeft. Of 1min.ai zulke velden levert, is niet bevestigd.
 
 ## 2. Installatie
 
@@ -41,8 +44,11 @@ Voorbeeldwaarden uit `.env.example` (`your_...`, `your-org`) worden bij het opst
 | `ROUTELLM_API_KEY` | — | Verplicht als fallback aanstaat |
 | `ROUTELLM_BASE_URL` | placeholder | https-URL van RouteLLM voor jouw organisatie (**verifiëren**) |
 | `ROUTELLM_MODEL` | placeholder | Model-ID voor de fallback (**verifiëren**) |
-| `MODEL_ALLOWLIST` | `glm-5-3-flash,deepseek-chat,deepseek-coder,qwen-turbo,qwen-plus` | Kandidaat-model-ID's. Wat bruikbaar is, hangt af van wat `/models` teruggeeft |
+| `PROXY_AUTH_TOKEN` | — (vereist) | Token dat clients als Bearer sturen. Minimaal 32 tekens en niet gelijk aan een providersleutel (`openssl rand -hex 32`) |
+| `HOST` | `127.0.0.1` | Bind-adres. Alleen `0.0.0.0` gebruiken achter een eigen beveiligde laag (in Docker is dit nodig, zie hieronder) |
+| `MODEL_ALLOWLIST` | — (vereist) | Model-ID's uit `npm run models`, in jouw voorkeursvolgorde. Geldig formaat: letters, cijfers en `._:/-` |
 | `DEFAULT_MODEL` | (leeg) | Voorkeursmodel; anders het eerste beschikbare model |
+| `PRICE_SORT` | `false` | Sorteren op prijs uit `/models`. Werkt alleen als elk beschikbaar model een prijs heeft; anders blijft de allowlist-volgorde gelden en volgt er een waarschuwing in de log |
 | `MAX_OUTPUT_TOKENS` | `2048` | Maximum voor `max_tokens` (wordt altijd meegestuurd) |
 | `MODEL_CACHE_TTL_SECONDS` | `300` | Hoe lang de modellijst in de cache blijft |
 | `MAX_REQUEST_BODY_BYTES` | `65536` | Maximale grootte van de request body (bij overschrijding: 413) |
@@ -72,7 +78,9 @@ curl http://localhost:3000/health
 docker compose down
 ```
 
-De image draait als niet-root gebruiker met een alleen-lezen bestandssysteem. Sleutels komen uitsluitend via `.env` binnen en zitten nooit in de image.
+De image draait als niet-root gebruiker met een alleen-lezen bestandssysteem. Sleutels komen uitsluitend via `.env` binnen en zitten nooit in de image. In de container luistert de server op `0.0.0.0`, maar `docker-compose.yml` koppelt de poort alleen aan `127.0.0.1` van de host. Zo is hij van buitenaf niet bereikbaar.
+
+Modellijst bekijken in de container: `docker compose run --rm llm-router node dist/listModels.js`
 
 ### CI (GitHub Actions)
 
@@ -85,12 +93,21 @@ Er zijn geen extra GitHub-secrets nodig. Het gepubliceerde package is standaard 
 
 ## 5. Modellen bijwerken
 
-Pas `MODEL_ALLOWLIST` aan en herstart de router. In de logregel `Modellijst bijgewerkt` zie je:
-- `available`: modellen die zowel in de allowlist als in `/models` staan;
-- `in_allowlist_not_in_api`: ID's die niet zijn gevonden (controleer of de spelling klopt);
-- `sorting`: sortering op prijs (als `/models` prijzen teruggeeft) of op de volgorde van de allowlist.
+1. **Bekijk wat 1min.ai nu echt aanbiedt** (één leesverzoek, de sleutel wordt niet getoond):
+   ```bash
+   set -a; . ./.env; set +a     # laadt .env in deze shell
+   npm run models
+   ```
+   Je krijgt alle model-ID's te zien. Per model staat erbij welke prijsvelden (indien aanwezig) in de respons zitten. Als `MODEL_ALLOWLIST` al gevuld is, zie je ook welke ID's `usable` zijn en welke `not_found`.
+2. **Zet de gewenste ID's in `MODEL_ALLOWLIST`**, exact gespeld zoals ze in de lijst staan, in je eigen voorkeursvolgorde. Zoek GLM-, DeepSeek- en Qwen-modellen in de lijst. Ga niet uit van namen als `deepseek-chat` of `qwen-turbo` zonder dat ze in de lijst staan.
+3. **Herstart de router.** In de logregel `Modellijst bijgewerkt` zie je:
+   - `available`: modellen die zowel in de allowlist als in `/models` staan;
+   - `in_allowlist_not_in_api`: ID's die niet zijn gevonden. Die worden nooit gebruikt;
+   - `sorting`: `prijs` (alleen met `PRICE_SORT=true` en volledige prijsinformatie) of `volgorde allowlist = beheerdersprioriteit (niet per se de goedkoopste)`.
 
-Met `GET /v1/models` zie je welke modellen op dit moment toegestaan zijn.
+Met `GET /v1/models` (met token) zie je welke modellen op dit moment toegestaan zijn, plus `ordering`.
+
+Let bij `PRICE_SORT=true` op het volgende: de router vergelijkt de ruwe getallen uit `/models`. De eenheid (per token, per 1K, credits) is niet bevestigd. Controleer dat handmatig in de uitvoer van `npm run models` voordat je dit aanzet.
 
 ## 6. Kostenwaarschuwingen
 
@@ -103,8 +120,9 @@ Met `GET /v1/models` zie je welke modellen op dit moment toegestaan zijn.
 
 ```bash
 curl -s http://localhost:3000/v1/chat/completions \
+  -H "Authorization: Bearer $PROXY_AUTH_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"model":"deepseek-chat","messages":[{"role":"user","content":"Hallo!"}],"max_tokens":256}'
+  -d '{"model":"<ID uit je allowlist>","messages":[{"role":"user","content":"Hallo!"}],"max_tokens":256}'
 ```
 
 - Bij succes krijg je het OpenAI-compatibele antwoord terug, plus de headers `X-Router-Provider` (`onemin` of `routellm`) en `X-Request-Id`.

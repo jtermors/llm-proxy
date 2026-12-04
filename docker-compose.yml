@@ -7,9 +7,10 @@ services:
     image: llm-router:latest
     container_name: llm-router
 
-    # Poort: host:container — pas de hostpoort aan als 3000 al in gebruik is
+    # Poort: alleen bereikbaar vanaf deze machine (127.0.0.1). Verwijder "127.0.0.1:" pas
+    # als er een eigen beveiligde laag (reverse proxy met TLS, firewall) voor staat.
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
 
     # Omgevingsvariabelen via een .env-bestand (nooit committen!)
     # Kopieer .env.example naar .env en vul de echte waarden in.
@@ -19,6 +20,9 @@ services:
     # Overschrijf hier desgewenst losse variabelen (geen geheimen):
     environment:
       NODE_ENV: production
+      # Binnen de container moet de server op alle interfaces luisteren; de afscherming
+      # gebeurt via de poortbinding hierboven (127.0.0.1).
+      HOST: 0.0.0.0
       PORT: "3000"
       LOG_LEVEL: info
       SHOW_COST_WARNING: "true"

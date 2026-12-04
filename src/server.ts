@@ -1,4 +1,5 @@
 // Express app setup: security headers, rate limiting, content-type + size checks, routes, error handling.
+import { createHash, timingSafeEqual } from 'node:crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
@@ -24,14 +25,34 @@ export function createApp(deps: CompletionsDeps): express.Express {
     );
   }
 
+  // Unauthenticated liveness probe; reveals nothing beyond "up".
   app.get('/health', (_req, res) => {
     res.json({ status: 'ok' });
+  });
+
+  // Everything under /v1 requires the proxy's own bearer token (constant-time comparison).
+  const expectedDigest = createHash('sha256').update(config.proxyAuthToken).digest();
+  app.use('/v1', (req: Request, res: Response, next: NextFunction) => {
+    const header = req.get('authorization') ?? '';
+    const match = /^Bearer\s+(.+)$/i.exec(header);
+    const given = createHash('sha256').update(match?.[1]?.trim() ?? '').digest();
+    if (!match || !timingSafeEqual(given, expectedDigest)) {
+      logger.warn('Verzoek geweigerd: ontbrekend of ongeldig proxy-token', { path: req.path });
+      res.set('WWW-Authenticate', 'Bearer');
+      return sendError(res, 401, 'unauthorized', 'Ontbrekend of ongeldig toegangstoken.');
+    }
+    next();
   });
 
   app.get('/v1/models', async (_req, res) => {
     try {
       const r = await resolver.getModels();
-      res.json({ object: 'list', data: r.models.map((m) => ({ id: m.id, object: 'model' })), default_model: r.defaultModel });
+      res.json({
+        object: 'list',
+        data: r.models.map((m) => ({ id: m.id, object: 'model' })),
+        default_model: r.defaultModel,
+        ordering: r.ordering,
+      });
     } catch {
       sendError(res, 503, 'models_unavailable', 'De lijst met beschikbare modellen kon niet worden opgehaald.');
     }

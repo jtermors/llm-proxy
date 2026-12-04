@@ -1,4 +1,5 @@
 // Test helpers: a URL-routing fetch mock and an app factory with fake (non-secret) config.
+import express from 'express';
 import { loadConfig, type Config } from '../src/config';
 import { createLogger } from '../src/logger';
 import { ModelResolver } from '../src/modelResolver';
@@ -39,9 +40,13 @@ export function mockFetch(routes: Record<string, Route>): jest.Mock & FetchLike 
   }) as jest.Mock & FetchLike;
 }
 
+/** Fake proxy token for tests only (not a real secret). */
+export const TEST_PROXY_TOKEN = 'test-proxy-token-0123456789abcdef-not-real';
+
 export function testConfig(overrides: Record<string, string> = {}): Config {
   return loadConfig({
     ONEMIN_API_KEY: 'test-onemin-key-not-real',
+    PROXY_AUTH_TOKEN: TEST_PROXY_TOKEN,
     MODEL_ALLOWLIST: 'glm-5-3-flash,deepseek-chat,qwen-plus',
     LOG_LEVEL: 'silent',
     RATE_LIMIT_PER_MINUTE: '0',
@@ -56,17 +61,28 @@ export const FALLBACK_ENV = {
   ROUTELLM_MODEL: 'route-llm',
 };
 
-export function buildApp(fetchImpl: FetchLike, env: Record<string, string> = {}) {
+/**
+ * Builds the app. By default a thin wrapper injects the valid proxy token when the test did not set
+ * an Authorization header, so scenario tests focus on routing. Pass `{ autoAuth: false }` to test auth.
+ */
+export function buildApp(fetchImpl: FetchLike, env: Record<string, string> = {}, opts: { autoAuth?: boolean } = {}) {
   const config = testConfig(env);
   const logger = createLogger('silent');
   const resolver = new ModelResolver(config, logger, fetchImpl);
-  const app = createApp({
+  const inner = createApp({
     config,
     logger,
     resolver,
     primary: createOneMinProvider(config, fetchImpl),
     fallback: createRouteLlmProvider(config, fetchImpl),
   });
+  if (opts.autoAuth === false) return { app: inner, config };
+  const app = express();
+  app.use((req, _res, next) => {
+    if (!req.headers.authorization) req.headers.authorization = `Bearer ${TEST_PROXY_TOKEN}`;
+    next();
+  });
+  app.use(inner);
   return { app, config };
 }
 

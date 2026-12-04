@@ -1,7 +1,7 @@
 import request from 'supertest';
 import { ProviderError, isFallbackEligible } from '../src/fallback';
 import {
-  FALLBACK_ENV, ONEMIN, ROUTELLM, buildApp, callsTo, completion, json, mockFetch, modelsResponse,
+  FALLBACK_ENV, ONEMIN, ROUTELLM, TEST_PROXY_TOKEN, buildApp, callsTo, completion, json, mockFetch, modelsResponse,
 } from './helpers';
 
 const MODELS = `GET ${ONEMIN}/models`;
@@ -226,6 +226,50 @@ describe('Invoervalidatie en beveiliging', () => {
     const res = await request(app).get('/health');
     expect(res.headers['x-content-type-options']).toBe('nosniff');
     expect(res.headers['x-powered-by']).toBeUndefined();
+  });
+});
+
+describe('Toegangscontrole (PROXY_AUTH_TOKEN)', () => {
+  const okFetch = () =>
+    mockFetch({ [MODELS]: () => json(200, modelsResponse), [ONEMIN_CHAT]: () => json(200, completion('deepseek-chat')) });
+
+  test.each([
+    ['zonder Authorization-header', undefined],
+    ['met verkeerd token', 'Bearer verkeerd-token'],
+    ['met juist token maar zonder Bearer-schema', TEST_PROXY_TOKEN],
+  ])('%s → 401 en geen upstream-aanroep', async (_label, header) => {
+    const f = okFetch();
+    const { app } = buildApp(f, {}, { autoAuth: false });
+    let req = request(app).post('/v1/chat/completions');
+    if (header) req = req.set('Authorization', header);
+    const res = await req.send({ model: 'deepseek-chat', messages: msgs });
+    expect(res.status).toBe(401);
+    expect(res.body.error.code).toBe('unauthorized');
+    expect(f).not.toHaveBeenCalled();
+    expect(JSON.stringify(res.body)).not.toContain(TEST_PROXY_TOKEN);
+  });
+
+  test('ook /v1/models vereist het token', async () => {
+    const { app } = buildApp(okFetch(), {}, { autoAuth: false });
+    expect((await request(app).get('/v1/models')).status).toBe(401);
+  });
+
+  test('met juist token → doorgelaten; /health blijft open', async () => {
+    const f = okFetch();
+    const { app } = buildApp(f, {}, { autoAuth: false });
+    const res = await request(app)
+      .post('/v1/chat/completions')
+      .set('Authorization', `Bearer ${TEST_PROXY_TOKEN}`)
+      .send({ model: 'deepseek-chat', messages: msgs });
+    expect(res.status).toBe(200);
+    expect((await request(app).get('/health')).status).toBe(200);
+  });
+
+  test('/v1/models meldt de gebruikte volgorde (allowlist = geen prijsclaim)', async () => {
+    const { app } = buildApp(okFetch());
+    const res = await request(app).get('/v1/models');
+    expect(res.body.ordering).toBe('allowlist');
+    expect(res.body.data.map((m: { id: string }) => m.id)).toEqual(['deepseek-chat', 'qwen-plus']);
   });
 });
 

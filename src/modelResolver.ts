@@ -37,12 +37,20 @@ export function extractInputCost(entry: Record<string, unknown>): number | undef
   return undefined;
 }
 
-/** Pure function: intersect API models with the allowlist and order them. */
+/**
+ * Pure function: intersect API models with the allowlist and order them.
+ *
+ * Ordering rules (deliberately conservative — never claim "cheapest" without evidence):
+ * - Default: allowlist order = admin priority. This is NOT necessarily the cheapest order.
+ * - Price order only if `priceSort` is true AND every available model has a parseable price.
+ *   Partial pricing would mix known and unknown costs, so it falls back to allowlist order.
+ */
 export function resolveModels(
   apiEntries: Array<Record<string, unknown>>,
   allowlist: string[],
   preferredDefault?: string,
   now = Date.now(),
+  priceSort = false,
 ): ResolvedModels {
   const byId = new Map<string, Record<string, unknown>>();
   for (const e of apiEntries) {
@@ -57,16 +65,69 @@ export function resolveModels(
     else models.push({ id, inputCost: extractInputCost(entry) });
   }
 
-  const pricingUsed = models.some((m) => m.inputCost !== undefined);
-  if (pricingUsed) {
-    // Stable sort: priced models ascending; unpriced models after, in allowlist order.
-    models.sort((a, b) => (a.inputCost ?? Infinity) - (b.inputCost ?? Infinity));
+  let pricingUsed = false;
+  let pricingNote: string | undefined;
+  if (priceSort) {
+    const priced = models.filter((m) => m.inputCost !== undefined).length;
+    if (models.length > 0 && priced === models.length) {
+      models.sort((a, b) => (a.inputCost as number) - (b.inputCost as number)); // stable
+      pricingUsed = true;
+    } else {
+      pricingNote =
+        priced === 0
+          ? 'PRICE_SORT staat aan, maar /models gaf geen prijsvelden; allowlist-volgorde gebruikt'
+          : `PRICE_SORT staat aan, maar slechts ${priced}/${models.length} modellen hebben een prijs; allowlist-volgorde gebruikt`;
+    }
   }
 
   const defaultModel =
     preferredDefault && models.some((m) => m.id === preferredDefault) ? preferredDefault : models[0]?.id;
 
-  return { models, defaultModel, pricingUsed, missingFromApi, fetchedAt: now };
+  return {
+    models,
+    defaultModel,
+    pricingUsed,
+    ordering: pricingUsed ? 'price' : 'allowlist',
+    pricingNote,
+    missingFromApi,
+    fetchedAt: now,
+  };
+}
+
+/**
+ * Fetches the raw model list from an OpenAI-compatible GET /models. Shared by the resolver
+ * and the `npm run models` admin script. Never includes the key in thrown messages.
+ */
+export async function fetchModelEntries(
+  baseUrl: string,
+  apiKey: string,
+  timeoutMs: number,
+  fetchImpl: FetchLike = globalThis.fetch,
+): Promise<Array<Record<string, unknown>>> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let payload: unknown;
+  try {
+    const res = await fetchImpl(`${baseUrl}/models`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
+      signal: controller.signal,
+      redirect: 'error',
+    });
+    if (!res.ok) throw new ModelDiscoveryError(`GET /models gaf HTTP ${res.status}`);
+    payload = await res.json();
+  } catch (e) {
+    if (e instanceof ModelDiscoveryError) throw e;
+    throw new ModelDiscoveryError('GET /models mislukt (netwerkfout, time-out of ongeldige JSON)');
+  } finally {
+    clearTimeout(timer);
+  }
+
+  // OpenAI shape is { data: [...] }; also accept a bare array or { models: [...] }.
+  const p = payload as Record<string, unknown> | unknown[];
+  const list = Array.isArray(p) ? p : Array.isArray(p?.data) ? p.data : Array.isArray(p?.models) ? p.models : undefined;
+  if (!list) throw new ModelDiscoveryError('GET /models gaf een onverwacht formaat');
+  return list.filter((e): e is Record<string, unknown> => !!e && typeof e === 'object');
 }
 
 export class ModelResolver {
@@ -104,40 +165,31 @@ export class ModelResolver {
   }
 
   async refresh(): Promise<ResolvedModels> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.config.requestTimeoutMs);
-    let payload: unknown;
-    try {
-      const res = await this.fetchImpl(`${this.config.onemin.baseUrl}/models`, {
-        method: 'GET',
-        headers: { Authorization: `Bearer ${this.config.onemin.apiKey}`, Accept: 'application/json' },
-        signal: controller.signal,
-        redirect: 'error',
-      });
-      if (!res.ok) throw new ModelDiscoveryError(`GET /models gaf HTTP ${res.status}`);
-      payload = await res.json();
-    } catch (e) {
-      if (e instanceof ModelDiscoveryError) throw e;
-      throw new ModelDiscoveryError('GET /models mislukt (netwerkfout, time-out of ongeldige JSON)');
-    } finally {
-      clearTimeout(timer);
-    }
+    const entries = await fetchModelEntries(
+      this.config.onemin.baseUrl,
+      this.config.onemin.apiKey,
+      this.config.requestTimeoutMs,
+      this.fetchImpl,
+    );
 
-    // OpenAI shape is { data: [...] }; also accept a bare array or { models: [...] }.
-    const p = payload as Record<string, unknown> | unknown[];
-    const list = Array.isArray(p) ? p : Array.isArray(p?.data) ? p.data : Array.isArray(p?.models) ? p.models : undefined;
-    if (!list) throw new ModelDiscoveryError('GET /models gaf een onverwacht formaat');
-    const entries = list.filter((e): e is Record<string, unknown> => !!e && typeof e === 'object');
-
-    const resolved = resolveModels(entries, this.config.modelAllowlist, this.config.preferredDefaultModel, this.now());
+    const resolved = resolveModels(
+      entries,
+      this.config.modelAllowlist,
+      this.config.preferredDefaultModel,
+      this.now(),
+      this.config.priceSort,
+    );
     this.cache = resolved;
 
     this.logger.info('Modellijst bijgewerkt', {
       available: resolved.models.map((m) => m.id),
       in_allowlist_not_in_api: resolved.missingFromApi,
-      sorting: resolved.pricingUsed ? 'prijs (oplopend)' : 'volgorde allowlist (geen prijsinformatie)',
+      sorting: resolved.pricingUsed
+        ? 'prijs (oplopend, uit /models)'
+        : 'volgorde allowlist = beheerdersprioriteit (niet per se de goedkoopste)',
       default_model: resolved.defaultModel,
     });
+    if (resolved.pricingNote) this.logger.warn(resolved.pricingNote);
     if (resolved.models.length === 0) {
       this.logger.warn('Geen enkel model uit MODEL_ALLOWLIST is beschikbaar bij 1min.ai; controleer de model-ID\'s');
     }
