@@ -1,14 +1,10 @@
-// Dynamic model discovery: GET /models on 1min.ai, intersected with the allowlist, cached for a TTL.
+// Provider-neutral model discovery: provider.listModels() ∩ allowlist, ordered by admin policy, cached for a TTL.
 import type { Config } from './config';
 import type { Logger } from './logger';
-import type { FetchLike, ResolvedModel, ResolvedModels } from './types';
+import type { LlmProvider } from './providers/types';
+import type { ResolvedModel, ResolvedModels, VerifiedPrices } from './types';
 
-export class ModelDiscoveryError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'ModelDiscoveryError';
-  }
-}
+export { fetchModelEntries, ModelDiscoveryError } from './providers/http';
 
 function toNumber(v: unknown): number | undefined {
   if (typeof v === 'number' && Number.isFinite(v) && v >= 0) return v;
@@ -20,9 +16,8 @@ function toNumber(v: unknown): number | undefined {
 }
 
 /**
- * Extracts an input price from a model entry. 1min.ai's /models exposes NO price fields
- * (observed 2026-12-05: only id/object/created/owned_by). Several common shapes are accepted so a
- * future catalog change is detected; units are unknown and only used for relative ordering.
+ * Diagnostic only (`npm run models`): detects price-like fields in a raw /models entry. NEVER used for ranking,
+ * because unit, currency and validity of such fields are unknown. Ranking uses only admin-verified MODEL_PRICES.
  */
 export function extractInputCost(entry: Record<string, unknown>): number | undefined {
   const direct = toNumber(entry.input_cost_per_token) ?? toNumber(entry.price) ?? toNumber(entry.input_price);
@@ -37,7 +32,7 @@ export function extractInputCost(entry: Record<string, unknown>): number | undef
   return undefined;
 }
 
-/** Output counterpart of extractInputCost. A bare `price`/`pricing` number is NOT treated as an output price. */
+/** Diagnostic counterpart of extractInputCost. A bare `price`/`pricing` number is NOT treated as an output price. */
 export function extractOutputCost(entry: Record<string, unknown>): number | undefined {
   const direct = toNumber(entry.output_cost_per_token) ?? toNumber(entry.output_price);
   if (direct !== undefined) return direct;
@@ -53,81 +48,80 @@ export interface ResolveOptions {
   allowlist: string[];
   /** Manual priority (subset of allowlist); remaining allowlist IDs follow in allowlist order. */
   preferenceOrder?: string[];
-  /** Admin-attested included/unlimited models; always ranked first (in preference order). */
+  /** Administrator-declared included/unlimited models; ranked first (in preference order). */
   includedModels?: string[];
   preferredDefault?: string;
   priceSort?: boolean;
+  verifiedPrices?: VerifiedPrices;
   maxOutputTokens?: number;
+  modelMaxOutputTokens?: Record<string, number>;
   priceEstimateInputTokens?: number;
 }
 
+function isValidPrice(p: { input: number; output: number } | undefined): p is { input: number; output: number } {
+  return !!p && Number.isFinite(p.input) && Number.isFinite(p.output) && p.input >= 0 && p.output >= 0;
+}
+
 /**
- * Pure function: intersect API models with the allowlist and order them.
- *
- * Order (deliberately conservative — never claim "cheapest" or "unlimited" without evidence):
- * 1. INCLUDED_MODELS that are available (admin attests the account terms include them).
- * 2. If PRICE_SORT is on AND every remaining model has BOTH an input and an output price in /models:
- *    ascending estimated cost = input × PRICE_ESTIMATE_INPUT_TOKENS + output × MAX_OUTPUT_TOKENS.
- * 3. Otherwise: MODEL_PREFERENCE_ORDER, then the rest of MODEL_ALLOWLIST — a manual preference, not a price ranking.
- * Models that are not in BOTH /models and the allowlist are never used.
+ * Pure function: intersect provider models with the allowlist and order them.
+ * 1. INCLUDED_MODELS that are available (administrator's statement; never inferred from the API).
+ * 2. If PRICE_SORT is on AND every remaining model has a valid verified price: ascending estimated cost.
+ *    Any missing/invalid price disables price sorting entirely (no partial price claims).
+ * 3. Otherwise: MODEL_PREFERENCE_ORDER, then the rest of MODEL_ALLOWLIST.
+ * Models not in BOTH the provider catalog and the allowlist are never used (new catalog models never auto-activate).
  */
-export function resolveModels(apiEntries: Array<Record<string, unknown>>, opts: ResolveOptions, now = Date.now()): ResolvedModels {
-  const { allowlist, preferenceOrder = [], includedModels = [], preferredDefault, priceSort = false } = opts;
-  const maxOut = opts.maxOutputTokens ?? 1024;
+export function resolveModels(apiModels: Array<{ id?: unknown }>, opts: ResolveOptions, now = Date.now()): ResolvedModels {
+  const { allowlist, preferenceOrder = [], includedModels = [], preferredDefault, priceSort = false, verifiedPrices } = opts;
+  const globalMax = opts.maxOutputTokens ?? 1024;
   const refIn = opts.priceEstimateInputTokens ?? 1000;
+  const ids = new Set(apiModels.map((m) => m.id).filter((id): id is string => typeof id === 'string' && id.length > 0));
 
-  const byId = new Map<string, Record<string, unknown>>();
-  for (const e of apiEntries) {
-    if (typeof e.id === 'string' && e.id) byId.set(e.id, e);
-  }
-
-  // Manual priority: preference order first, then the remaining allowlist entries.
   const manualOrder = [...preferenceOrder.filter((id) => allowlist.includes(id)), ...allowlist.filter((id) => !preferenceOrder.includes(id))];
 
   const available: ResolvedModel[] = [];
   const missingFromApi: string[] = [];
   for (const id of manualOrder) {
-    const entry = byId.get(id);
-    if (!entry) {
+    if (!ids.has(id)) {
       missingFromApi.push(id);
       continue;
     }
-    const inputCost = extractInputCost(entry);
-    const outputCost = extractOutputCost(entry);
-    const estimatedCost = inputCost !== undefined && outputCost !== undefined ? inputCost * refIn + outputCost * maxOut : undefined;
-    available.push({ id, inputCost, outputCost, estimatedCost, rankReason: 'admin_preference_order' });
+    const maxOutputTokens = Math.min(opts.modelMaxOutputTokens?.[id] ?? globalMax, globalMax);
+    const price = verifiedPrices?.prices[id];
+    const m: ResolvedModel = { id, maxOutputTokens, rankReason: 'admin_preference' };
+    if (isValidPrice(price)) {
+      m.inputPrice = price.input;
+      m.outputPrice = price.output;
+      m.estimatedCost = price.input * refIn + price.output * maxOutputTokens;
+    }
+    available.push(m);
   }
 
   const included = available.filter((m) => includedModels.includes(m.id));
-  included.forEach((m) => (m.rankReason = 'included_admin_verified'));
+  included.forEach((m) => (m.rankReason = 'included_manual'));
   const rest = available.filter((m) => !includedModels.includes(m.id));
 
   let pricingUsed = false;
   let pricingNote: string | undefined;
   if (priceSort && rest.length > 0) {
     const priced = rest.filter((m) => m.estimatedCost !== undefined).length;
-    if (priced === rest.length) {
-      rest.sort((a, b) => (a.estimatedCost as number) - (b.estimatedCost as number)); // stable
-      rest.forEach((m) => (m.rankReason = 'price_estimate'));
-      pricingUsed = true;
+    if (!verifiedPrices) {
+      pricingNote = 'PRICE_SORT staat aan, maar er zijn geen geverifieerde prijzen (MODEL_PRICES); handmatige volgorde gebruikt';
+    } else if (priced !== rest.length) {
+      pricingNote = `PRICE_SORT staat aan, maar slechts ${priced}/${rest.length} beschikbare modellen hebben een geldige geverifieerde prijs; prijssortering uitgeschakeld, handmatige volgorde gebruikt`;
     } else {
-      pricingNote =
-        priced === 0
-          ? 'PRICE_SORT staat aan, maar /models gaf geen (input- én output)prijzen; handmatige voorkeursvolgorde gebruikt'
-          : `PRICE_SORT staat aan, maar slechts ${priced}/${rest.length} modellen hebben input- én outputprijs; handmatige voorkeursvolgorde gebruikt`;
+      rest.sort((a, b) => (a.estimatedCost as number) - (b.estimatedCost as number)); // stable
+      rest.forEach((m) => (m.rankReason = 'verified_price'));
+      pricingUsed = true;
     }
   }
 
   const models = [...included, ...rest];
   const configuredDefault = preferredDefault && models.some((m) => m.id === preferredDefault) ? preferredDefault : undefined;
-  const defaultModel = configuredDefault ?? models[0]?.id;
-  const defaultReason = configuredDefault ? 'default_model_config' : models[0]?.rankReason;
   const base = pricingUsed ? 'price' : 'preference';
-
   return {
     models,
-    defaultModel,
-    defaultReason,
+    defaultModel: configuredDefault ?? models[0]?.id,
+    defaultReason: configuredDefault ? 'default_model_config' : models[0]?.rankReason,
     pricingUsed,
     ordering: included.length > 0 ? (`included>${base}` as const) : base,
     pricingNote,
@@ -136,55 +130,38 @@ export function resolveModels(apiEntries: Array<Record<string, unknown>>, opts: 
   };
 }
 
-/**
- * Fetches the raw model list from an OpenAI-compatible GET /models. Shared by the resolver
- * and the `npm run models` admin script. Never includes the key in thrown messages.
- */
-export async function fetchModelEntries(
-  baseUrl: string,
-  apiKey: string,
-  timeoutMs: number,
-  fetchImpl: FetchLike = globalThis.fetch,
-): Promise<Array<Record<string, unknown>>> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  let payload: unknown;
-  try {
-    const res = await fetchImpl(`${baseUrl}/models`, {
-      method: 'GET',
-      headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
-      signal: controller.signal,
-      redirect: 'error',
-    });
-    if (!res.ok) throw new ModelDiscoveryError(`GET /models gaf HTTP ${res.status}`);
-    payload = await res.json();
-  } catch (e) {
-    if (e instanceof ModelDiscoveryError) throw e;
-    throw new ModelDiscoveryError('GET /models mislukt (netwerkfout, time-out of ongeldige JSON)');
-  } finally {
-    clearTimeout(timer);
-  }
+export type CatalogState = 'not_loaded' | 'ok' | 'stale' | 'error';
 
-  // OpenAI shape is { data: [...] }; also accept a bare array or { models: [...] }.
-  const p = payload as Record<string, unknown> | unknown[];
-  const list = Array.isArray(p) ? p : Array.isArray(p?.data) ? p.data : Array.isArray(p?.models) ? p.models : undefined;
-  if (!list) throw new ModelDiscoveryError('GET /models gaf een onverwacht formaat');
-  return list.filter((e): e is Record<string, unknown> => !!e && typeof e === 'object');
+export interface CatalogStatus {
+  state: CatalogState;
+  fetchedAt?: number;
+  lastErrorAt?: number;
+  /** Router-generated message only (no upstream body, no secrets). */
+  lastError?: string;
+  resolved?: ResolvedModels;
 }
 
 export class ModelResolver {
   private cache?: ResolvedModels;
   private inflight?: Promise<ResolvedModels>;
+  private lastError?: { at: number; message: string };
 
   constructor(
     private readonly config: Config,
     private readonly logger: Logger,
-    private readonly fetchImpl: FetchLike = globalThis.fetch,
+    private readonly provider: Pick<LlmProvider, 'listModels'>,
     private readonly now: () => number = Date.now,
   ) {}
 
   private isFresh(): boolean {
     return !!this.cache && this.now() - this.cache.fetchedAt < this.config.modelCacheTtlSeconds * 1000;
+  }
+
+  /** Snapshot for the admin status endpoint. Never triggers a provider request. */
+  getStatus(): CatalogStatus {
+    const failedAfterCache = !!this.lastError && (!this.cache || this.lastError.at >= this.cache.fetchedAt);
+    const state: CatalogState = !this.cache ? (this.lastError ? 'error' : 'not_loaded') : this.isFresh() && !failedAfterCache ? 'ok' : 'stale';
+    return { state, fetchedAt: this.cache?.fetchedAt, lastErrorAt: this.lastError?.at, lastError: this.lastError?.message, resolved: this.cache };
   }
 
   /** Returns cached models, refreshing when expired. Serves stale cache if a refresh fails. */
@@ -207,29 +184,34 @@ export class ModelResolver {
   }
 
   async refresh(): Promise<ResolvedModels> {
-    const entries = await fetchModelEntries(
-      this.config.onemin.baseUrl,
-      this.config.onemin.apiKey,
-      this.config.requestTimeoutMs,
-      this.fetchImpl,
-    );
-
+    let models;
+    try {
+      models = await this.provider.listModels();
+    } catch (e) {
+      this.lastError = { at: this.now(), message: (e as Error).name === 'ModelDiscoveryError' ? (e as Error).message : 'modellijst ophalen mislukt' };
+      throw e;
+    }
+    const c = this.config;
     const resolved = resolveModels(
-      entries,
+      models,
       {
-        allowlist: this.config.modelAllowlist,
-        preferenceOrder: this.config.modelPreferenceOrder,
-        includedModels: this.config.includedModels,
-        preferredDefault: this.config.preferredDefaultModel,
-        priceSort: this.config.priceSort,
-        maxOutputTokens: this.config.maxOutputTokens,
-        priceEstimateInputTokens: this.config.priceEstimateInputTokens,
+        allowlist: c.modelAllowlist,
+        preferenceOrder: c.modelPreferenceOrder,
+        includedModels: c.includedModels,
+        preferredDefault: c.preferredDefaultModel,
+        priceSort: c.priceSort,
+        verifiedPrices: c.verifiedPrices,
+        maxOutputTokens: c.maxOutputTokens,
+        modelMaxOutputTokens: c.modelMaxOutputTokens,
+        priceEstimateInputTokens: c.priceEstimateInputTokens,
       },
       this.now(),
     );
     this.cache = resolved;
+    this.lastError = undefined;
 
     this.logger.info('Modellijst bijgewerkt', {
+      catalog_size: models.length,
       available: resolved.models.map((m) => m.id),
       in_allowlist_not_in_api: resolved.missingFromApi,
       ordering: resolved.ordering,
@@ -239,7 +221,7 @@ export class ModelResolver {
     });
     if (resolved.pricingNote) this.logger.warn(resolved.pricingNote);
     if (resolved.models.length === 0) {
-      this.logger.warn('Geen enkel model uit MODEL_ALLOWLIST is beschikbaar bij 1min.ai; controleer de model-ID\'s');
+      this.logger.warn("Geen enkel model uit MODEL_ALLOWLIST is beschikbaar bij de provider; controleer de model-ID's");
     }
     return resolved;
   }

@@ -1,9 +1,9 @@
 // Model resolver (intersection, selection policy, caching) + config + diagnostics + logger.
 import { ConfigError, loadConfig } from '../src/config';
 import { createLogger } from '../src/logger';
-import { ModelResolver, extractInputCost, extractOutputCost, resolveModels } from '../src/modelResolver';
+import { extractInputCost, extractOutputCost, resolveModels } from '../src/modelResolver';
 import { buildReport } from '../src/listModels';
-import { ONEMIN, json, mockFetch, testConfig } from './helpers';
+import { ONEMIN, json, mockFetch, resolverFor, testConfig } from './helpers';
 
 const silent = createLogger('silent');
 
@@ -18,21 +18,29 @@ describe('resolveModels: allowlist-doorsnede en selectiebeleid', () => {
     expect(r.defaultModel).toBe('deepseek-flash');
   });
 
-  test('nieuw upstream-model buiten de allowlist wordt nooit geselecteerd', () => {
-    const r = resolveModels([{ id: 'brand-new-cheap-model', pricing: { input: 0, output: 0 } }, { id: 'qwen3.8-flash' }], {
-      allowlist, priceSort: true,
-    });
+  test('nieuw upstream-model buiten de allowlist wordt nooit geselecteerd (ook niet met prijs)', () => {
+    const vp = { unit: 'credits/1M tokens', source: 'test', checkedAt: '2026-12-01', prices: { 'qwen3.8-flash': { input: 1, output: 1 } } };
+    const r = resolveModels([{ id: 'brand-new-cheap-model' }, { id: 'qwen3.8-flash' }], { allowlist, priceSort: true, verifiedPrices: vp });
     expect(ids(r)).toEqual(['qwen3.8-flash']);
   });
 
-  test('geen prijs/unlimited-info → handmatige volgorde (allowlist), reden admin_preference_order', () => {
+  test('geen geverifieerde prijzen → handmatige volgorde (allowlist), reden admin_preference', () => {
     const r = resolveModels([{ id: 'qwen3.8-flash' }, { id: 'qwen3.7-flash' }, { id: 'deepseek-flash' }], { allowlist, priceSort: true });
     expect(r.pricingUsed).toBe(false);
     expect(r.ordering).toBe('preference');
     expect(ids(r)).toEqual(['deepseek-flash', 'qwen3.7-flash', 'qwen3.8-flash']);
-    expect(r.models.every((m) => m.rankReason === 'admin_preference_order')).toBe(true);
-    expect(r.defaultReason).toBe('admin_preference_order');
-    expect(r.pricingNote).toMatch(/geen/);
+    expect(r.models.every((m) => m.rankReason === 'admin_preference')).toBe(true);
+    expect(r.defaultReason).toBe('admin_preference');
+    expect(r.pricingNote).toMatch(/geen geverifieerde/);
+  });
+
+  test('prijsvelden in /models worden genegeerd voor rangschikking', () => {
+    const r = resolveModels(
+      [{ id: 'qwen3.8-flash', pricing: { input: 0, output: 0 } }, { id: 'deepseek-flash', pricing: { input: 9, output: 9 } }] as unknown as Array<{ id: string }>,
+      { allowlist, priceSort: true },
+    );
+    expect(r.pricingUsed).toBe(false);
+    expect(ids(r)).toEqual(['deepseek-flash', 'qwen3.8-flash']);
   });
 
   test('MODEL_PREFERENCE_ORDER gaat voor; rest volgt in allowlist-volgorde', () => {
@@ -42,60 +50,61 @@ describe('resolveModels: allowlist-doorsnede en selectiebeleid', () => {
     expect(r.defaultModel).toBe('qwen3.8-flash');
   });
 
-  const fullyPriced = [
-    { id: 'deepseek-flash', pricing: { prompt: '0.0000003', completion: '0.000001' } },
-    { id: 'qwen3.8-flash', input_cost_per_token: 0.0000001, output_cost_per_token: 0.000004 },
-    { id: 'glm-5.3-flash', input_price: 0.0000004, output_price: 0.0000005 },
-    { id: 'qwen3.7-flash', pricing: { input: 0.0000002, output: 0.000002 } },
-  ];
+  const all = allowlist.map((id) => ({ id }));
+  const verified = {
+    unit: 'credits per 1M tokens',
+    source: 'https://example.invalid/prijzen',
+    checkedAt: '2026-12-01',
+    prices: {
+      'deepseek-flash': { input: 0.3, output: 1 },
+      'qwen3.8-flash': { input: 0.1, output: 4 },
+      'glm-5.3-flash': { input: 0.4, output: 0.5 },
+      'qwen3.7-flash': { input: 0.2, output: 2 },
+    },
+  };
 
-  test('prijzen aanwezig maar PRICE_SORT uit → handmatige volgorde (geen claim "goedkoopste")', () => {
-    const r = resolveModels(fullyPriced, { allowlist });
+  test('geverifieerde prijzen maar PRICE_SORT uit → handmatige volgorde', () => {
+    const r = resolveModels(all, { allowlist, verifiedPrices: verified });
     expect(r.pricingUsed).toBe(false);
-    expect(r.ordering).toBe('preference');
     expect(ids(r)).toEqual(allowlist);
   });
 
-  test('PRICE_SORT aan + input- én outputprijs voor elk model → oplopend op geschatte totale kosten', () => {
-    // est = in*1000 + out*1024:  glm 0.0004+0.000512=0.000912; deepseek 0.0003+0.001024=0.001324;
-    // qwen3.7 0.0002+0.002048=0.002248; qwen3.8 0.0001+0.004096=0.004196
-    const r = resolveModels(fullyPriced, { allowlist, priceSort: true, maxOutputTokens: 1024, priceEstimateInputTokens: 1000 });
+  test('PRICE_SORT + geldige geverifieerde prijs voor elk model → oplopend op input + begrensde output', () => {
+    // est = in*1000 + out*1024: glm 400+512=912; deepseek 300+1024=1324; qwen3.7 200+2048=2248; qwen3.8 100+4096=4196
+    const r = resolveModels(all, { allowlist, priceSort: true, verifiedPrices: verified, maxOutputTokens: 1024, priceEstimateInputTokens: 1000 });
     expect(r.pricingUsed).toBe(true);
     expect(r.ordering).toBe('price');
     expect(ids(r)).toEqual(['glm-5.3-flash', 'deepseek-flash', 'qwen3.7-flash', 'qwen3.8-flash']);
-    expect(r.models.every((m) => m.rankReason === 'price_estimate')).toBe(true);
-    expect(r.models[0]?.estimatedCost).toBeCloseTo(0.000912, 9);
+    expect(r.models.every((m) => m.rankReason === 'verified_price')).toBe(true);
+    expect(r.models[0]?.estimatedCost).toBeCloseTo(912, 6);
   });
 
-  test('outputlimiet beïnvloedt de rangschikking (begrensde output telt mee)', () => {
-    // Met slechts 10 outputtokens domineert de inputprijs: qwen3.8 (laagste input) wordt eerst.
-    const r = resolveModels(fullyPriced, { allowlist, priceSort: true, maxOutputTokens: 10, priceEstimateInputTokens: 1000 });
-    expect(ids(r)[0]).toBe('qwen3.8-flash');
+  test('per-model outputlimiet telt mee in de rangschikking en wordt begrensd door de globale limiet', () => {
+    const r = resolveModels(all, {
+      allowlist, priceSort: true, verifiedPrices: verified, maxOutputTokens: 1024, priceEstimateInputTokens: 1000,
+      modelMaxOutputTokens: { 'qwen3.8-flash': 16, 'glm-5.3-flash': 99999 },
+    });
+    expect(ids(r)[0]).toBe('qwen3.8-flash'); // 100 + 64
+    expect(r.models.find((m) => m.id === 'glm-5.3-flash')?.maxOutputTokens).toBe(1024);
   });
 
-  test('alleen inputprijs (geen outputprijs) → geen prijssortering, met waarschuwing', () => {
-    const r = resolveModels([{ id: 'deepseek-flash', price: 5 }, { id: 'qwen3.8-flash', input_cost_per_token: 1 }], { allowlist, priceSort: true });
-    expect(r.pricingUsed).toBe(false);
-    expect(ids(r)).toEqual(['deepseek-flash', 'qwen3.8-flash']);
-    expect(r.pricingNote).toMatch(/geen/);
-  });
-
-  test('onvolledige prijzen → handmatige volgorde met waarschuwing', () => {
-    const partial = [fullyPriced[0] as Record<string, unknown>, { id: 'qwen3.8-flash' }];
-    const r = resolveModels(partial, { allowlist, priceSort: true });
+  test('ontbrekende of ongeldige prijs → prijssortering helemaal uit, met waarschuwing', () => {
+    const partial = { ...verified, prices: { 'deepseek-flash': { input: 1, output: 1 }, 'qwen3.8-flash': { input: Number.NaN, output: 1 } } };
+    const r = resolveModels([{ id: 'deepseek-flash' }, { id: 'qwen3.8-flash' }], { allowlist, priceSort: true, verifiedPrices: partial });
     expect(r.pricingUsed).toBe(false);
     expect(r.pricingNote).toMatch(/1\/2/);
+    expect(r.models.every((m) => m.rankReason === 'admin_preference')).toBe(true);
   });
 
-  test('INCLUDED_MODELS (beheerdersverklaring) eerst, daarna prijs of voorkeur', () => {
-    const r = resolveModels(fullyPriced, { allowlist, includedModels: ['qwen3.8-flash'], priceSort: true, maxOutputTokens: 1024 });
+  test('INCLUDED_MODELS (handmatig) eerst, daarna prijs of voorkeur', () => {
+    const r = resolveModels(all, { allowlist, includedModels: ['qwen3.8-flash'], priceSort: true, verifiedPrices: verified, maxOutputTokens: 1024 });
     expect(ids(r)).toEqual(['qwen3.8-flash', 'glm-5.3-flash', 'deepseek-flash', 'qwen3.7-flash']);
-    expect(r.models[0]?.rankReason).toBe('included_admin_verified');
-    expect(r.models[1]?.rankReason).toBe('price_estimate');
+    expect(r.models[0]?.rankReason).toBe('included_manual');
+    expect(r.models[1]?.rankReason).toBe('verified_price');
     expect(r.ordering).toBe('included>price');
-    expect(r.defaultReason).toBe('included_admin_verified');
+    expect(r.defaultReason).toBe('included_manual');
 
-    const noPrices = resolveModels(allowlist.map((id) => ({ id })), { allowlist, includedModels: ['qwen3.7-flash'] });
+    const noPrices = resolveModels(all, { allowlist, includedModels: ['qwen3.7-flash'] });
     expect(ids(noPrices)[0]).toBe('qwen3.7-flash');
     expect(noPrices.ordering).toBe('included>preference');
   });
@@ -103,7 +112,7 @@ describe('resolveModels: allowlist-doorsnede en selectiebeleid', () => {
   test('INCLUDED_MODELS dat niet in /models staat wordt niet gebruikt', () => {
     const r = resolveModels([{ id: 'deepseek-flash' }], { allowlist, includedModels: ['qwen3.8-flash'] });
     expect(ids(r)).toEqual(['deepseek-flash']);
-    expect(r.defaultReason).toBe('admin_preference_order');
+    expect(r.defaultReason).toBe('admin_preference');
   });
 
   test('een ID dat niet in /models staat wordt nooit gebruikt, ook niet als standaard', () => {
@@ -145,7 +154,7 @@ describe('ModelResolver (caching en foutafhandeling)', () => {
   test('cachet resultaat binnen TTL en ververst daarna', async () => {
     let now = 1_000_000;
     const f = mockFetch({ [MODELS]: () => json(200, { data: [{ id: 'deepseek-flash' }] }) });
-    const r = new ModelResolver(testConfig({ MODEL_CACHE_TTL_SECONDS: '60' }), silent, f, () => now);
+    const r = resolverFor(testConfig({ MODEL_CACHE_TTL_SECONDS: '60' }), f, () => now);
     await r.getModels();
     await r.getModels();
     expect(f).toHaveBeenCalledTimes(1);
@@ -157,7 +166,7 @@ describe('ModelResolver (caching en foutafhandeling)', () => {
 
   test('accepteert ook een kale array en { models: [...] }', async () => {
     for (const payload of [[{ id: 'qwen3.8-flash' }], { models: [{ id: 'qwen3.8-flash' }] }]) {
-      const r = new ModelResolver(testConfig(), silent, mockFetch({ [MODELS]: () => json(200, payload) }));
+      const r = resolverFor(testConfig(), mockFetch({ [MODELS]: () => json(200, payload) }));
       expect((await r.getModels()).models.map((m) => m.id)).toEqual(['qwen3.8-flash']);
     }
   });
@@ -166,7 +175,7 @@ describe('ModelResolver (caching en foutafhandeling)', () => {
     let now = 0;
     let fail = false;
     const f = mockFetch({ [MODELS]: () => (fail ? json(500, 'x') : json(200, { data: [{ id: 'deepseek-flash' }] })) });
-    const r = new ModelResolver(testConfig({ MODEL_CACHE_TTL_SECONDS: '1' }), silent, f, () => now);
+    const r = resolverFor(testConfig({ MODEL_CACHE_TTL_SECONDS: '1' }), f, () => now);
     await r.getModels();
     fail = true;
     now = 5_000;
@@ -174,8 +183,8 @@ describe('ModelResolver (caching en foutafhandeling)', () => {
   });
 
   test('gooit fout zonder cache bij HTTP-fout of onverwacht formaat', async () => {
-    await expect(new ModelResolver(testConfig(), silent, mockFetch({ [MODELS]: () => json(401, 'no') })).getModels()).rejects.toThrow('HTTP 401');
-    await expect(new ModelResolver(testConfig(), silent, mockFetch({ [MODELS]: () => json(200, { foo: 1 }) })).getModels()).rejects.toThrow('onverwacht');
+    await expect(resolverFor(testConfig(), mockFetch({ [MODELS]: () => json(401, 'no') })).getModels()).rejects.toThrow('HTTP 401');
+    await expect(resolverFor(testConfig(), mockFetch({ [MODELS]: () => json(200, { foo: 1 }) })).getModels()).rejects.toThrow('onverwacht');
   });
 });
 
@@ -230,7 +239,7 @@ describe('loadConfig', () => {
 
   test('PROXY_AUTH_TOKEN verplicht, minimaal 32 tekens, geen voorbeeldwaarde, niet gelijk aan providersleutel', () => {
     const { PROXY_AUTH_TOKEN: _omit, ...rest } = BASE;
-    expect(() => loadConfig(rest)).toThrow(/PROXY_AUTH_TOKEN ontbreekt/);
+    expect(() => loadConfig(rest)).toThrow(/PROXY_AUTH_TOKEN of PROXY_AUTH_TOKEN_SHA256 ontbreekt/);
     expect(() => loadConfig({ ...BASE, PROXY_AUTH_TOKEN: 'kort' })).toThrow(/minimaal 32/);
     expect(() => loadConfig({ ...BASE, PROXY_AUTH_TOKEN: 'your_proxy_token_here_aaaaaaaaaaaaaaaaaaaa' })).toThrow(/voorbeeldwaarde/);
     const same = 'identical-key-0123456789abcdef0123456789';

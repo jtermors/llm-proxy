@@ -1,6 +1,7 @@
 // Error classification and fallback eligibility.
 import { VERIFIED_FALLBACK_TRIGGERS, type FallbackTrigger } from './config';
 import type { Logger } from './logger';
+import type { ClassifiedProviderError, ProviderErrorClass } from './providers/types';
 import type { ProviderName } from './types';
 
 export type ProviderErrorKind =
@@ -116,6 +117,44 @@ export function classifyError(err: unknown, enabled: readonly FallbackTrigger[] 
   if (status === 422) return { category: 'unprocessable', eligible: false, reason: 'HTTP 422: onverwerkbare aanvraag, geen fallback' };
   if (status >= 400 && status < 500) return { category: 'client_error', eligible: false, reason: `HTTP ${status}: clientfout, geen fallback` };
   return { category: 'upstream_error', eligible: false, reason: `HTTP ${status}: geen fallback` };
+}
+
+/** Maps a detailed category onto the provider-neutral error class. */
+export function toErrorClass(category: ErrorCategory): ProviderErrorClass {
+  switch (category) {
+    case 'auth_error':
+    case 'forbidden':
+      return 'auth_config';
+    case 'bad_request':
+    case 'unprocessable':
+    case 'client_error':
+      return 'invalid_request';
+    case 'insufficient_credits':
+      return 'insufficient_credits';
+    case 'rate_limited':
+      return 'rate_limited';
+    case 'provider_unavailable':
+      return 'provider_unavailable';
+    case 'timeout':
+    case 'network_error':
+      return 'timeout_network';
+    default:
+      return 'unknown';
+  }
+}
+
+/** Shared classifier for OpenAI-compatible providers, in the adapter's return shape. */
+export function classifyOpenAiCompatibleError(err: unknown, enabled: readonly FallbackTrigger[]): ClassifiedProviderError {
+  const c = classifyError(err, enabled);
+  const pe = err instanceof ProviderError ? err : undefined;
+  return {
+    errorClass: toErrorClass(c.category),
+    category: c.category,
+    trigger: c.trigger,
+    fallbackEligible: c.eligible,
+    reason: c.reason,
+    metadata: { upstream_status: pe?.status, upstream_error_code: upstreamErrorCode(pe?.body) },
+  };
 }
 
 /** Classifies, logs (no bodies, no prompt content) and returns whether a fallback is allowed. */

@@ -62,7 +62,7 @@ describe('POST /v1/chat/completions', () => {
     const res = await request(app).post('/v1/chat/completions').send({ messages: msgs });
     expect(res.status).toBe(200);
     expect(bodyOf(callsTo(f, `${ONEMIN}/chat`)[0]).model).toBe('deepseek-flash'); // glm-5.3-flash not in /models
-    expect(res.headers['x-router-selection']).toBe('admin_preference_order');
+    expect(res.headers['x-router-selection']).toBe('admin_preference');
   });
 
   test('1c. MODEL_PREFERENCE_ORDER bepaalt het standaardmodel', async () => {
@@ -89,7 +89,8 @@ describe('POST /v1/chat/completions', () => {
     expect(res.headers['x-router-finish-reason']).toBe('length');
     const done = lines.map((l) => JSON.parse(l)).find((r) => r.msg === 'Aanvraag voltooid');
     expect(done).toMatchObject({ finish_reason: 'length', max_tokens: 20, usage: { completion_tokens: 20, reasoning_tokens: 20 } });
-    expect(lines.some((l) => l.includes('finish_reason=length'))).toBe(true);
+    expect(done.warnings).toEqual(['truncated', 'empty_content']);
+    expect(res.headers['x-router-warning']).toBe('truncated, empty_content');
   });
 
   test('2. Model niet toegestaan (wel bij provider): 400, geen upstream chat-aanroep', async () => {
@@ -142,7 +143,8 @@ describe('POST /v1/chat/completions', () => {
     expect(res.status).toBe(200);
     expect(res.body.choices[0].message.content).toBe('Amsterdam');
     expect(res.headers['x-router-provider']).toBe('routellm');
-    expect(res.headers['x-router-selection']).toBe('fallback:insufficient_quota');
+    expect(res.headers['x-router-fallback']).toBe('true');
+    expect(res.headers['x-router-fallback-reason']).toBe('insufficient_quota');
     const rcall = callsTo(f, ROUTELLM)[0];
     expect(bodyOf(rcall).model).toBe('route-llm');
     expect(bodyOf(rcall).max_tokens).toBe(1024); // same output cap on the fallback
@@ -183,7 +185,7 @@ describe('POST /v1/chat/completions', () => {
     const res = await request(app).post('/v1/chat/completions').send({ model: 'qwen3.8-flash', messages: msgs });
     expect(res.status).toBe(200);
     expect(res.headers['x-router-provider']).toBe('routellm');
-    expect(res.headers['x-router-selection']).toBe(`fallback:${trigger}`);
+    expect(res.headers['x-router-fallback-reason']).toBe(trigger);
     expect(callsTo(f, `${ONEMIN}/chat`)).toHaveLength(1);
     expect(callsTo(f, ROUTELLM)).toHaveLength(1);
   });
@@ -436,8 +438,8 @@ describe('Toegangscontrole (PROXY_AUTH_TOKEN)', () => {
     const { app } = buildApp(okFetch());
     const res = await request(app).get('/v1/models');
     expect(res.body.ordering).toBe('preference');
-    expect(res.body.default_reason).toBe('admin_preference_order');
-    expect(res.body.data[0].rank_reason).toBe('admin_preference_order');
+    expect(res.body.default_reason).toBe('admin_preference');
+    expect(res.body.data[0].rank_reason).toBe('admin_preference');
     expect(res.body.data.map((m: { id: string }) => m.id)).toEqual(['deepseek-flash', 'qwen3.8-flash']);
   });
 });

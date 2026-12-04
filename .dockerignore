@@ -23,6 +23,11 @@ README.md
 UNVERIFIED.md
 *.md
 
+# Platformmarker en lokale scripts (niet nodig in de image)
+.abacus.donotdelete
+scripts
+docs
+
 # OS-bestanden
 .DS_Store
 Thumbs.db

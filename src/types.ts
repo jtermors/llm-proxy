@@ -42,40 +42,52 @@ export interface ChatCompletionResponse {
   [key: string]: unknown;
 }
 
-export type ProviderName = 'onemin' | 'routellm';
-
-export interface ChatProvider {
-  readonly name: ProviderName;
-  chatCompletion(req: UpstreamChatRequest): Promise<ChatCompletionResponse>;
-}
+/** Provider identifier (adapter name), e.g. 'onemin' or 'routellm'. */
+export type ProviderName = string;
 
 /**
- * Why a model got its position. Never claims "cheapest" or "unlimited" on its own:
- * - included_admin_verified: listed in INCLUDED_MODELS by the admin after checking account terms.
- * - price_estimate: ranked by input+capped-output price from /models (only when every candidate is priced).
- * - admin_preference_order: manual MODEL_PREFERENCE_ORDER / allowlist order (no price claim).
+ * Why a model was chosen / got its position. Never claims "cheapest" or "unlimited" on its own:
+ * - included_manual: listed in INCLUDED_MODELS by the administrator (checked on INCLUDED_MODELS_CHECKED_AT).
+ * - verified_price: ranked by admin-verified prices (MODEL_PRICES with unit, source and check date).
+ * - admin_preference: manual MODEL_PREFERENCE_ORDER / allowlist order (no price claim).
+ * - task_preference: first available model from TASK_PREFERENCE_<TASK> (selected via X-Router-Task).
+ * - default_model_config: DEFAULT_MODEL.
+ * - client_requested: the client named an allowed model.
  */
-export type SelectionReason = 'included_admin_verified' | 'price_estimate' | 'admin_preference_order';
+export type SelectionReason =
+  | 'included_manual'
+  | 'verified_price'
+  | 'admin_preference'
+  | 'task_preference'
+  | 'default_model_config'
+  | 'client_requested';
+
+/** Internal schema for admin-verified prices. All prices share one unit. */
+export interface VerifiedPrices {
+  unit: string;
+  source: string;
+  /** ISO date (YYYY-MM-DD) on which the administrator checked the prices. */
+  checkedAt: string;
+  prices: Record<string, { input: number; output: number }>;
+}
 
 export interface ResolvedModel {
   id: string;
-  /** Input price per token (as exposed by /models) if present, else undefined. */
-  inputCost?: number;
-  /** Output price per token (as exposed by /models) if present, else undefined. */
-  outputCost?: number;
-  /** Estimated cost for a reference request (input tokens + MAX_OUTPUT_TOKENS), only when both prices exist. */
+  /** Effective output limit for this model (per-model limit capped by MAX_OUTPUT_TOKENS). */
+  maxOutputTokens: number;
+  inputPrice?: number;
+  outputPrice?: number;
+  /** Estimated cost (input × PRICE_ESTIMATE_INPUT_TOKENS + output × maxOutputTokens) in the verified unit. */
   estimatedCost?: number;
-  rankReason: SelectionReason;
+  rankReason: Extract<SelectionReason, 'included_manual' | 'verified_price' | 'admin_preference'>;
 }
 
 export interface ResolvedModels {
   models: ResolvedModel[];
   defaultModel: string | undefined;
-  /** Why the default model was chosen (DEFAULT_MODEL config, or the rank reason of the first model). */
-  defaultReason?: SelectionReason | 'default_model_config';
-  /** True only when (part of) the order was determined by price. */
+  defaultReason?: SelectionReason;
+  /** True only when (part of) the order was determined by verified prices. */
   pricingUsed: boolean;
-  /** How the order was determined, for logs and /v1/models. */
   ordering: 'preference' | 'price' | 'included>preference' | 'included>price';
   /** Why price sorting was not applied (if requested but impossible). */
   pricingNote?: string;

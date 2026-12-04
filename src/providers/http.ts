@@ -65,6 +65,49 @@ export async function postChatCompletion(opts: HttpCallOptions, body: UpstreamCh
   }
 }
 
+export class ModelDiscoveryError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ModelDiscoveryError';
+  }
+}
+
+/**
+ * Fetches the raw model list from an OpenAI-compatible GET /models (one read-only request, no retries).
+ * Never includes the key in thrown messages.
+ */
+export async function fetchModelEntries(
+  baseUrl: string,
+  apiKey: string,
+  timeoutMs: number,
+  fetchImpl: FetchLike = globalThis.fetch,
+): Promise<Array<Record<string, unknown>>> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let payload: unknown;
+  try {
+    const res = await fetchImpl(`${baseUrl}/models`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
+      signal: controller.signal,
+      redirect: 'error',
+    });
+    if (!res.ok) throw new ModelDiscoveryError(`GET /models gaf HTTP ${res.status}`);
+    payload = await res.json();
+  } catch (e) {
+    if (e instanceof ModelDiscoveryError) throw e;
+    throw new ModelDiscoveryError('GET /models mislukt (netwerkfout, time-out of ongeldige JSON)');
+  } finally {
+    clearTimeout(timer);
+  }
+
+  // OpenAI shape is { data: [...] }; also accept a bare array or { models: [...] }.
+  const p = payload as Record<string, unknown> | unknown[];
+  const list = Array.isArray(p) ? p : Array.isArray(p?.data) ? p.data : Array.isArray(p?.models) ? p.models : undefined;
+  if (!list) throw new ModelDiscoveryError('GET /models gaf een onverwacht formaat');
+  return list.filter((e): e is Record<string, unknown> => !!e && typeof e === 'object');
+}
+
 /* TODO(streaming): SSE support.
  * - Forward `data:` chunks as they arrive.
  * - Only treat the stream as complete when `data: [DONE]` is received; otherwise raise

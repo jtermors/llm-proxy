@@ -2,7 +2,8 @@
 // which field names / pricing fields the entries carry, and how MODEL_ALLOWLIST compares.
 // Needs only ONEMIN_API_KEY. Never prints the key. Makes exactly one read-only GET request.
 import { ONEMIN_BASE_URL } from './config';
-import { extractInputCost, extractOutputCost, fetchModelEntries } from './modelResolver';
+import { extractInputCost, extractOutputCost } from './modelResolver';
+import { fetchModelEntries } from './providers/http';
 
 const PRICE_KEYS = ['pricing', 'input_cost_per_token', 'output_cost_per_token', 'price', 'input_price', 'output_price'];
 

@@ -1,5 +1,6 @@
 // Loads and validates configuration from environment variables. Fails fast on invalid input.
-import type { LogLevel } from './types';
+import { createHash } from 'node:crypto';
+import type { LogLevel, VerifiedPrices } from './types';
 
 export const ONEMIN_BASE_URL = 'https://api.1min.ai/openai/v1';
 
@@ -10,6 +11,11 @@ const MIN_TOKEN_LENGTH = 32;
 export const ONEMIN_MAX_OUTPUT_TOKENS = 32_768;
 /** Below this, reasoning models (e.g. glm-5.3-flash, deepseek-flash) often return empty/truncated (yet charged) answers. */
 export const LOW_OUTPUT_TOKENS_WARNING = 256;
+/** 1min.ai documents a 100,000-character limit per request (2026-12-05); enforced locally over all message text. */
+export const MAX_TOTAL_MESSAGE_CHARS = 100_000;
+/** Task types a client may hint via the X-Router-Task header. */
+export const TASK_TYPES = ['simple', 'complex'] as const;
+export type TaskType = (typeof TASK_TYPES)[number];
 
 /**
  * Conditions under which a failed 1min.ai request may be retried ONCE at RouteLLM.
@@ -26,8 +32,24 @@ export interface Config {
   port: number;
   /** Bind address. Defaults to loopback so the proxy is not exposed by accident. */
   host: string;
-  /** Shared secret clients must send as "Authorization: Bearer <token>" on /v1/*. */
-  proxyAuthToken: string;
+  /** Plain proxy token (if configured that way); only kept so the logger can scrub it. */
+  proxyAuthToken?: string;
+  /** SHA-256 digest of the proxy token clients send as "Authorization: Bearer <token>" on /v1/*. */
+  proxyAuthDigest: Buffer;
+  /** Optional separate admin token digest; when set, /v1/admin/* also requires "X-Admin-Token". */
+  adminTokenDigest?: Buffer;
+  adminToken?: string;
+  maxConcurrency: number;
+  /** Exact allowed browser origins. Empty = no CORS headers at all. */
+  corsOrigins: string[];
+  /** ISO date on which the administrator last checked INCLUDED_MODELS against the account terms. */
+  includedModelsCheckedAt?: string;
+  /** Admin-verified prices (MODEL_PRICES + unit/source/check date). */
+  verifiedPrices?: VerifiedPrices;
+  /** Per-model output limits (each ≤ MAX_OUTPUT_TOKENS). */
+  modelMaxOutputTokens: Record<string, number>;
+  /** Ordered candidate models per task type (subsets of the allowlist). */
+  taskPreferences: Record<TaskType, string[]>;
   /** Sort by price only when the admin opts in AND every available model carries a price. */
   priceSort: boolean;
   onemin: { apiKey: string; baseUrl: string };
@@ -97,6 +119,27 @@ function parseList(value: string | undefined): string[] {
     .filter((s, i, arr) => s.length > 0 && arr.indexOf(s) === i);
 }
 
+/** Accepts YYYY-MM-DD that is a real calendar date and not more than one day in the future. */
+function parseCheckedDate(name: string, value: string | undefined, problems: string[]): string | undefined {
+  const v = value?.trim();
+  if (!v) return undefined;
+  const d = new Date(`${v}T00:00:00Z`);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(v) || Number.isNaN(d.getTime()) || d.toISOString().slice(0, 10) !== v) {
+    problems.push(`${name} moet een datum zijn in het formaat JJJJ-MM-DD (kreeg "${v}")`);
+    return undefined;
+  }
+  if (d.getTime() > Date.now() + 86_400_000) problems.push(`${name} ligt in de toekomst`);
+  return v;
+}
+
+/** Splits "id:a:b" from the right, so model IDs may themselves contain ':'. */
+function splitFromRight(entry: string, parts: number): string[] | undefined {
+  const segs = entry.split(':');
+  if (segs.length < parts) return undefined;
+  const tail = segs.splice(segs.length - (parts - 1));
+  return [segs.join(':'), ...tail];
+}
+
 function isHttpsUrl(value: string): boolean {
   try {
     const u = new URL(value);
@@ -164,12 +207,78 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     problems.push(`FALLBACK_TRIGGERS bevat onbekende waarden: ${badTriggers.join(', ')} (toegestaan: ${FALLBACK_TRIGGERS.join(', ')})`);
   }
 
+  // Proxy auth: either the plain token (≥32 chars) or its SHA-256 hex digest — exactly one of them.
   const proxyAuthToken = env.PROXY_AUTH_TOKEN?.trim() ?? '';
-  if (!proxyAuthToken) problems.push('PROXY_AUTH_TOKEN ontbreekt (vereist; clients sturen dit als Bearer-token)');
-  else if (PLACEHOLDER_PATTERN.test(proxyAuthToken)) problems.push('PROXY_AUTH_TOKEN bevat nog de voorbeeldwaarde');
+  const proxyAuthSha = env.PROXY_AUTH_TOKEN_SHA256?.trim().toLowerCase() ?? '';
+  let proxyAuthDigest = Buffer.alloc(32);
+  if (proxyAuthToken && proxyAuthSha) {
+    problems.push('Stel PROXY_AUTH_TOKEN óf PROXY_AUTH_TOKEN_SHA256 in, niet allebei');
+  } else if (proxyAuthSha) {
+    if (!/^[0-9a-f]{64}$/.test(proxyAuthSha)) problems.push('PROXY_AUTH_TOKEN_SHA256 moet 64 hexadecimale tekens zijn (SHA-256)');
+    else proxyAuthDigest = Buffer.from(proxyAuthSha, 'hex');
+  } else if (!proxyAuthToken) {
+    problems.push('PROXY_AUTH_TOKEN of PROXY_AUTH_TOKEN_SHA256 ontbreekt (vereist; clients sturen het token als Bearer-token)');
+  } else if (PLACEHOLDER_PATTERN.test(proxyAuthToken)) problems.push('PROXY_AUTH_TOKEN bevat nog de voorbeeldwaarde');
   else if (proxyAuthToken.length < MIN_TOKEN_LENGTH) problems.push(`PROXY_AUTH_TOKEN moet minimaal ${MIN_TOKEN_LENGTH} tekens zijn`);
   else if (proxyAuthToken === oneminKey || proxyAuthToken === env.ROUTELLM_API_KEY?.trim()) {
     problems.push('PROXY_AUTH_TOKEN mag niet gelijk zijn aan een provider-API-sleutel');
+  } else proxyAuthDigest = createHash('sha256').update(proxyAuthToken).digest();
+
+  const adminToken = env.ADMIN_TOKEN?.trim() || undefined;
+  if (adminToken) {
+    if (PLACEHOLDER_PATTERN.test(adminToken)) problems.push('ADMIN_TOKEN bevat nog de voorbeeldwaarde');
+    else if (adminToken.length < MIN_TOKEN_LENGTH) problems.push(`ADMIN_TOKEN moet minimaal ${MIN_TOKEN_LENGTH} tekens zijn`);
+    else if ([proxyAuthToken, oneminKey, env.ROUTELLM_API_KEY?.trim()].includes(adminToken)) {
+      problems.push('ADMIN_TOKEN moet verschillen van PROXY_AUTH_TOKEN en de provider-sleutels');
+    }
+  }
+
+  const includedModelsCheckedAt = parseCheckedDate('INCLUDED_MODELS_CHECKED_AT', env.INCLUDED_MODELS_CHECKED_AT, problems);
+  if (includedModels.length > 0 && !env.INCLUDED_MODELS_CHECKED_AT?.trim()) {
+    problems.push('INCLUDED_MODELS_CHECKED_AT (JJJJ-MM-DD) is verplicht zodra INCLUDED_MODELS is ingesteld');
+  }
+
+  // Verified prices: MODEL_PRICES=id:input:output,...  + unit, source and check date (all required together).
+  let verifiedPrices: VerifiedPrices | undefined;
+  const priceEntries = parseList(env.MODEL_PRICES);
+  if (priceEntries.length > 0) {
+    const unit = env.MODEL_PRICES_UNIT?.trim() ?? '';
+    const source = env.MODEL_PRICES_SOURCE?.trim() ?? '';
+    const checkedAt = parseCheckedDate('MODEL_PRICES_CHECKED_AT', env.MODEL_PRICES_CHECKED_AT, problems);
+    if (!unit || PLACEHOLDER_PATTERN.test(unit)) problems.push('MODEL_PRICES_UNIT is verplicht bij MODEL_PRICES (bijv. "credits per 1M tokens")');
+    if (!source || PLACEHOLDER_PATTERN.test(source)) problems.push('MODEL_PRICES_SOURCE is verplicht bij MODEL_PRICES (URL of omschrijving van de bron)');
+    if (!env.MODEL_PRICES_CHECKED_AT?.trim()) problems.push('MODEL_PRICES_CHECKED_AT (JJJJ-MM-DD) is verplicht bij MODEL_PRICES');
+    const prices: VerifiedPrices['prices'] = {};
+    for (const entry of priceEntries) {
+      const parts = splitFromRight(entry, 3);
+      const input = Number(parts?.[1]);
+      const output = Number(parts?.[2]);
+      if (!parts || !parts[0] || parts[1] === '' || parts[2] === '' || !Number.isFinite(input) || !Number.isFinite(output) || input < 0 || output < 0) {
+        problems.push(`MODEL_PRICES-item "${entry}" is ongeldig (verwacht id:inputprijs:outputprijs, getallen ≥ 0)`);
+        continue;
+      }
+      if (!allowlist.includes(parts[0])) problems.push(`MODEL_PRICES bevat ${parts[0]}, dat niet in MODEL_ALLOWLIST staat`);
+      if (prices[parts[0]]) problems.push(`MODEL_PRICES bevat ${parts[0]} dubbel`);
+      prices[parts[0]] = { input, output };
+    }
+    verifiedPrices = { unit, source, checkedAt: checkedAt ?? '', prices };
+  }
+
+  const taskPreferences = {} as Record<TaskType, string[]>;
+  for (const t of TASK_TYPES) {
+    taskPreferences[t] = subsetOfAllowlist(`TASK_PREFERENCE_${t.toUpperCase()}`, parseList(env[`TASK_PREFERENCE_${t.toUpperCase()}`]));
+  }
+
+  const corsOrigins = parseList(env.CORS_ORIGINS);
+  for (const o of corsOrigins) {
+    let ok = false;
+    try {
+      const u = new URL(o);
+      ok = (u.protocol === 'https:' || u.protocol === 'http:') && u.origin === o;
+    } catch {
+      ok = false;
+    }
+    if (!ok) problems.push(`CORS_ORIGINS-item "${o}" is geen exacte origin (bijv. https://app.example.nl; geen '*', pad of slash aan het eind)`);
   }
 
   const host = env.HOST?.trim() || '127.0.0.1';
@@ -192,7 +301,16 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const config: Config = {
     port: parseIntInRange('PORT', env.PORT, 3000, 1, 65535, problems),
     host,
-    proxyAuthToken,
+    proxyAuthToken: proxyAuthToken || undefined,
+    proxyAuthDigest,
+    adminToken,
+    adminTokenDigest: adminToken ? createHash('sha256').update(adminToken).digest() : undefined,
+    maxConcurrency: parseIntInRange('MAX_CONCURRENCY', env.MAX_CONCURRENCY, 8, 1, 1000, problems),
+    corsOrigins,
+    includedModelsCheckedAt,
+    verifiedPrices,
+    modelMaxOutputTokens: {},
+    taskPreferences,
     priceSort: bool('PRICE_SORT', false),
     onemin: { apiKey: oneminKey, baseUrl: ONEMIN_BASE_URL },
     routellm,
@@ -212,6 +330,18 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     trustProxy,
     rateLimitPerMinute: parseIntInRange('RATE_LIMIT_PER_MINUTE', env.RATE_LIMIT_PER_MINUTE, 60, 0, 100_000, problems),
   };
+
+  // Per-model output limits: MODEL_MAX_OUTPUT_TOKENS=id:n,...  (each n in 16..MAX_OUTPUT_TOKENS).
+  for (const entry of parseList(env.MODEL_MAX_OUTPUT_TOKENS)) {
+    const parts = splitFromRight(entry, 2);
+    const n = Number(parts?.[1]);
+    if (!parts || !parts[0] || !Number.isInteger(n) || n < 16 || n > config.maxOutputTokens) {
+      problems.push(`MODEL_MAX_OUTPUT_TOKENS-item "${entry}" is ongeldig (verwacht id:n met 16 ≤ n ≤ MAX_OUTPUT_TOKENS=${config.maxOutputTokens})`);
+      continue;
+    }
+    if (!allowlist.includes(parts[0])) problems.push(`MODEL_MAX_OUTPUT_TOKENS bevat ${parts[0]}, dat niet in MODEL_ALLOWLIST staat`);
+    config.modelMaxOutputTokens[parts[0]] = n;
+  }
 
   if (problems.length > 0) throw new ConfigError(problems);
   return config;

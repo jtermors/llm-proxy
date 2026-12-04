@@ -2,8 +2,7 @@
 import { ConfigError, LOW_OUTPUT_TOKENS_WARNING, VERIFIED_FALLBACK_TRIGGERS, loadConfig } from './config';
 import { createLogger } from './logger';
 import { ModelResolver } from './modelResolver';
-import { createOneMinProvider } from './providers/onemin';
-import { createRouteLlmProvider } from './providers/routellm';
+import { createProviderRegistry } from './providers/registry';
 import { createApp } from './server';
 
 async function main(): Promise<void> {
@@ -16,10 +15,9 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  const logger = createLogger(config.logLevel, [config.onemin.apiKey, config.routellm.apiKey, config.proxyAuthToken]);
-  const resolver = new ModelResolver(config, logger);
-  const primary = createOneMinProvider(config);
-  const fallback = createRouteLlmProvider(config);
+  const logger = createLogger(config.logLevel, [config.onemin.apiKey, config.routellm.apiKey, config.proxyAuthToken, config.adminToken]);
+  const { primary, fallback } = createProviderRegistry(config);
+  const resolver = new ModelResolver(config, logger, primary);
 
   if (fallback && config.showCostWarning) {
     logger.warn('LET OP: RouteLLM-fallback staat aan. Elke fallback-aanvraag kan extra kosten veroorzaken bij Abacus AI.', {
@@ -31,7 +29,7 @@ async function main(): Promise<void> {
     const unverified = config.fallbackTriggers.filter((t) => !VERIFIED_FALLBACK_TRIGGERS.includes(t));
     logger.info('Fallback-triggers', { triggers: config.fallbackTriggers });
     if (unverified.length > 0) {
-      logger.warn('Niet-gedocumenteerde fallback-triggers staan aan; dit kan dubbele kosten geven als de eerste aanvraag toch is verwerkt', { unverified });
+      logger.warn('LET OP: niet-gedocumenteerde fallback-triggers staan aan. Als de eerste aanvraag toch is verwerkt, betaal je dubbel (1min.ai én RouteLLM).', { unverified });
     }
   }
   if (config.maxOutputTokens < LOW_OUTPUT_TOKENS_WARNING) {
@@ -41,8 +39,11 @@ async function main(): Promise<void> {
   }
   if (config.includedModels.length > 0) {
     logger.warn('INCLUDED_MODELS is ingesteld: deze modellen krijgen voorrang op basis van JOUW verklaring dat ze inbegrepen/onbeperkt zijn. De 1min.ai-API kan dit niet bevestigen.', {
-      included_models: config.includedModels,
+      included_models: config.includedModels, checked_at: config.includedModelsCheckedAt,
     });
+  }
+  if (config.priceSort && !config.verifiedPrices) {
+    logger.warn('PRICE_SORT=true maar MODEL_PRICES ontbreekt: er wordt niet op prijs gesorteerd');
   }
 
   try {

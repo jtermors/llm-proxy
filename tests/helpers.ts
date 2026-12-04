@@ -74,24 +74,24 @@ export function buildApp(
   // With a logSink, log at debug level WITHOUT the secret-scrubbing safety net, so a leak test proves the code
   // never passes keys/prompts to the logger in the first place.
   const logger = opts.logSink ? createLogger('debug', [], opts.logSink) : createLogger('silent');
-  const resolver = new ModelResolver(config, logger, fetchImpl);
-  const inner = createApp({
-    config,
-    logger,
-    resolver,
-    primary: createOneMinProvider(config, fetchImpl),
-    fallback: createRouteLlmProvider(config, fetchImpl),
-  });
-  if (opts.autoAuth === false) return { app: inner, config };
+  const primary = createOneMinProvider(config, fetchImpl);
+  const resolver = new ModelResolver(config, logger, primary);
+  const inner = createApp({ config, logger, resolver, primary, fallback: createRouteLlmProvider(config, fetchImpl) });
+  if (opts.autoAuth === false) return { app: inner, config, resolver };
   const app = express();
   app.use((req, _res, next) => {
     if (!req.headers.authorization) req.headers.authorization = `Bearer ${TEST_PROXY_TOKEN}`;
     next();
   });
   app.use(inner);
-  return { app, config };
+  return { app, config, resolver };
 }
 
 export function callsTo(fetchMock: jest.Mock, prefix: string): unknown[][] {
   return fetchMock.mock.calls.filter((c) => String(c[0]).startsWith(prefix));
+}
+
+/** Resolver backed by the real 1min.ai adapter over a mocked fetch. */
+export function resolverFor(config: Config, fetchImpl: FetchLike, now?: () => number): ModelResolver {
+  return new ModelResolver(config, createLogger('silent'), createOneMinProvider(config, fetchImpl), now);
 }
