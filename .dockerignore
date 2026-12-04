@@ -1,0 +1,28 @@
+# Versiebeheer
+.git
+.gitignore
+
+# Lokale omgevingsvariabelen — NOOIT in de image opnemen
+.env
+.env.*
+!.env.example
+
+# Node modules worden opnieuw geïnstalleerd tijdens de build
+node_modules
+
+# Build-output en tests: dist/ wordt in de builder-fase opnieuw gemaakt.
+# LET OP: src/ en tsconfig*.json NIET uitsluiten — de builder-fase heeft ze nodig.
+dist
+coverage
+tests
+jest.config.js
+.github
+
+# Documentatie
+README.md
+UNVERIFIED.md
+*.md
+
+# OS-bestanden
+.DS_Store
+Thumbs.db

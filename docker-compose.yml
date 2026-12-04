@@ -1,0 +1,63 @@
+services:
+  llm-router:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runner
+    image: llm-router:latest
+    container_name: llm-router
+
+    # Poort: host:container — pas de hostpoort aan als 3000 al in gebruik is
+    ports:
+      - "3000:3000"
+
+    # Omgevingsvariabelen via een .env-bestand (nooit committen!)
+    # Kopieer .env.example naar .env en vul de echte waarden in.
+    env_file:
+      - .env
+
+    # Overschrijf hier desgewenst losse variabelen (geen geheimen):
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      LOG_LEVEL: info
+      SHOW_COST_WARNING: "true"
+
+    # Herstart automatisch bij crash, maar niet bij handmatige stop
+    restart: unless-stopped
+
+    # Resourcelimieten — pas aan op basis van verwacht gebruik
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
+        reservations:
+          cpus: "0.10"
+          memory: 64M
+
+    # Gezondheidscontrole (spiegelt de HEALTHCHECK in de Dockerfile)
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+    # Logging: houd logbestanden klein zodat gevoelige data niet eindeloos bewaard blijft
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    # Lees-only bestandssysteem waar mogelijk (verhoogt veiligheid)
+    read_only: true
+    tmpfs:
+      - /tmp
+
+    # Geen extra Linux-capabilities nodig voor een Node HTTP-server
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true

@@ -63,6 +63,26 @@ npm test                  # tests (Jest, met gemockte HTTP-aanroepen)
 
 Volgorde bij het opstarten: configuratie controleren (bij een fout stopt de router direct) → modellen ophalen → server starten. Als het ophalen van de modellen mislukt, start de server toch en probeert hij het opnieuw bij de eerste aanvraag. Bij SIGTERM/SIGINT sluit de server netjes af.
 
+### Docker
+
+```bash
+cp .env.example .env      # vul echte sleutels in; .env staat in .gitignore en .dockerignore
+docker compose up -d --build
+curl http://localhost:3000/health
+docker compose down
+```
+
+De image draait als niet-root gebruiker met een alleen-lezen bestandssysteem. Sleutels komen uitsluitend via `.env` binnen en zitten nooit in de image.
+
+### CI (GitHub Actions)
+
+`.github/workflows/ci.yml` draait bij elke push en pull request op `main`:
+
+1. `npm ci` → typecheck → tests → build (zonder echte API-sleutels; alle tests gebruiken nagebootste HTTP).
+2. Docker-image bouwen. Bij een push naar `main` of een tag `vX.Y.Z` wordt het image gepubliceerd naar `ghcr.io/<eigenaar>/<repo>` met de ingebouwde `GITHUB_TOKEN`. Pull requests bouwen alleen en pushen niet.
+
+Er zijn geen extra GitHub-secrets nodig. Het gepubliceerde package is standaard privé; zichtbaarheid pas je aan via GitHub → Packages.
+
 ## 5. Modellen bijwerken
 
 Pas `MODEL_ALLOWLIST` aan en herstart de router. In de logregel `Modellijst bijgewerkt` zie je:
