@@ -1,0 +1,106 @@
+# LLM-router (1min.ai → Abacus RouteLLM)
+
+Een minimale, veilige server-side proxy met een OpenAI-compatibel endpoint (`POST /v1/chat/completions`). De proxy stuurt verzoeken naar **1min.ai** en valt, als je dat aanzet, terug op **Abacus RouteLLM**.
+
+## 1. Architectuur & aannames
+
+```
+Client → Express (/v1/chat/completions)
+  → helmet, rate limit, Content-Type-controle, limiet op body-grootte (vóór het parsen)
+  → validatie (messages, role, content, model, max_tokens)
+  → model-resolver: GET /models (gecachet) ∩ MODEL_ALLOWLIST
+  → 1min.ai (één poging, geen automatische retry)
+      ↳ fout die in aanmerking komt + fallback aan → RouteLLM (één poging)
+  → gestructureerde JSON-fout (geen stacktraces, geen upstream-details)
+```
+
+- 1min.ai basis-URL: `https://api.1min.ai/openai/v1` (bevestigd)
+- Fallback **alleen** bij: HTTP 402, HTTP 429 met `insufficient`/`credit`/`quota`/`balance` in de body, en HTTP 502/503/504.
+- **Geen** fallback bij: 400, 401, 403, 422, andere 4xx, 500, time-outs (het verzoek is mogelijk al verwerkt en gefactureerd), netwerkfouten, ongeldige 2xx-antwoorden en onvolledige streams.
+- Alleen de velden uit een vaste lijst gaan door naar de provider: `model, messages, max_tokens, temperature, top_p, stop, presence_penalty, frequency_penalty, user`. `n` > 1 wordt geweigerd.
+- API-sleutels komen alleen uit omgevingsvariabelen, nooit uit het verzoek van de client.
+- Er is geen authenticatie: zet de proxy achter je eigen auth-laag of gebruik hem alleen server-to-server.
+
+## 2. Installatie
+
+Vereist: Node.js 18.17 of hoger.
+
+```bash
+npm install
+cp .env.example .env   # vul daarna je echte sleutels in .env in
+```
+
+Voorbeeldwaarden uit `.env.example` (`your_...`, `your-org`) worden bij het opstarten **geweigerd**.
+
+## 3. Configuratie
+
+| Variabele | Standaard | Uitleg |
+|-----------|-----------|--------|
+| `ONEMIN_API_KEY` | — (vereist) | API-sleutel van 1min.ai |
+| `ROUTELLM_ENABLED` / `FALLBACK_ENABLED` | `false` | Zet de RouteLLM-fallback aan (de twee namen werken hetzelfde) |
+| `ROUTELLM_API_KEY` | — | Verplicht als fallback aanstaat |
+| `ROUTELLM_BASE_URL` | placeholder | https-URL van RouteLLM voor jouw organisatie (**verifiëren**) |
+| `ROUTELLM_MODEL` | placeholder | Model-ID voor de fallback (**verifiëren**) |
+| `MODEL_ALLOWLIST` | `glm-5-3-flash,deepseek-chat,deepseek-coder,qwen-turbo,qwen-plus` | Kandidaat-model-ID's. Wat bruikbaar is, hangt af van wat `/models` teruggeeft |
+| `DEFAULT_MODEL` | (leeg) | Voorkeursmodel; anders het eerste beschikbare model |
+| `MAX_OUTPUT_TOKENS` | `2048` | Maximum voor `max_tokens` (wordt altijd meegestuurd) |
+| `MODEL_CACHE_TTL_SECONDS` | `300` | Hoe lang de modellijst in de cache blijft |
+| `MAX_REQUEST_BODY_BYTES` | `65536` | Maximale grootte van de request body (bij overschrijding: 413) |
+| `REQUEST_TIMEOUT_MS` | `30000` | Time-out per aanroep naar een provider |
+| `PORT` | `3000` | Poort van de server |
+| `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` of `silent` |
+| `SHOW_COST_WARNING` | `true` | Waarschuwing bij het opstarten dat de fallback extra kosten geeft |
+| `RATE_LIMIT_PER_MINUTE` | `60` | Maximaal aantal verzoeken per minuut per IP (`0` = uit) |
+| `TRUST_PROXY` | `false` | Express-instelling `trust proxy`. Zet dit alleen aan achter een eigen reverse proxy |
+
+## 4. Starten
+
+```bash
+npm run dev               # ontwikkeling (ts-node)
+npm run build && npm start  # productie (dist/)
+npm test                  # tests (Jest, met gemockte HTTP-aanroepen)
+```
+
+Volgorde bij het opstarten: configuratie controleren (bij een fout stopt de router direct) → modellen ophalen → server starten. Als het ophalen van de modellen mislukt, start de server toch en probeert hij het opnieuw bij de eerste aanvraag. Bij SIGTERM/SIGINT sluit de server netjes af.
+
+## 5. Modellen bijwerken
+
+Pas `MODEL_ALLOWLIST` aan en herstart de router. In de logregel `Modellijst bijgewerkt` zie je:
+- `available`: modellen die zowel in de allowlist als in `/models` staan;
+- `in_allowlist_not_in_api`: ID's die niet zijn gevonden (controleer of de spelling klopt);
+- `sorting`: sortering op prijs (als `/models` prijzen teruggeeft) of op de volgorde van de allowlist.
+
+Met `GET /v1/models` zie je welke modellen op dit moment toegestaan zijn.
+
+## 6. Kostenwaarschuwingen
+
+- **Een fallback kost extra.** Elke aanvraag die naar RouteLLM gaat, wordt apart gefactureerd door Abacus AI.
+- **Geen automatische retry.** Er komt nooit een tweede poging bij dezelfde provider.
+- **Time-out = geen fallback.** Het oorspronkelijke verzoek kan al gefactureerd zijn. Een fallback zou de kosten dan verdubbelen.
+- `max_tokens` wordt altijd begrensd op `MAX_OUTPUT_TOKENS`.
+
+## 7. API-gebruik
+
+```bash
+curl -s http://localhost:3000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"deepseek-chat","messages":[{"role":"user","content":"Hallo!"}],"max_tokens":256}'
+```
+
+- Bij succes krijg je het OpenAI-compatibele antwoord terug, plus de headers `X-Router-Provider` (`onemin` of `routellm`) en `X-Request-Id`.
+- Fouten hebben deze vorm: `{"error":{"message":"…","type":"…","code":"…","request_id":"…"}}`.
+- Belangrijke codes: `model_not_allowed` (400), `invalid_request` (400), `unsupported_media_type` (415), `payload_too_large` (413), `insufficient_credits` (402), `upstream_timeout` (504), `provider_unavailable` (503), `streaming_not_implemented` (501).
+- `stream: true` wordt voorlopig geweigerd met **501**.
+- Overige endpoints: `GET /health` en `GET /v1/models`.
+
+## 8. Niet-bevestigde API-gedragingen (handmatig verifiëren)
+
+Zie [UNVERIFIED.md](./UNVERIFIED.md) voor de details. Kort samengevat:
+1. De exacte HTTP-status en foutbody bij "onvoldoende tegoed" op 1min.ai
+2. Of `GET /models` prijsvelden teruggeeft
+3. De exacte RouteLLM basis-URL voor jouw organisatie
+4. Het exacte RouteLLM model-ID in jouw abonnement
+5. Of het 1min.ai-endpoint SSE-streaming ondersteunt
+6. Het formaat van de rate-limit-headers op 1min.ai
+7. Of `/models` contextvenstergroottes bevat
+8. De exacte model-ID-string van GLM-5.3 Flash op 1min.ai
