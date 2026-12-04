@@ -1,5 +1,5 @@
 // Entry point: validate config → discover models → start server → graceful shutdown.
-import { ConfigError, loadConfig } from './config';
+import { ConfigError, LOW_OUTPUT_TOKENS_WARNING, VERIFIED_FALLBACK_TRIGGERS, loadConfig } from './config';
 import { createLogger } from './logger';
 import { ModelResolver } from './modelResolver';
 import { createOneMinProvider } from './providers/onemin';
@@ -27,6 +27,23 @@ async function main(): Promise<void> {
     });
   }
   if (!fallback) logger.info('RouteLLM-fallback staat uit');
+  if (fallback) {
+    const unverified = config.fallbackTriggers.filter((t) => !VERIFIED_FALLBACK_TRIGGERS.includes(t));
+    logger.info('Fallback-triggers', { triggers: config.fallbackTriggers });
+    if (unverified.length > 0) {
+      logger.warn('Niet-gedocumenteerde fallback-triggers staan aan; dit kan dubbele kosten geven als de eerste aanvraag toch is verwerkt', { unverified });
+    }
+  }
+  if (config.maxOutputTokens < LOW_OUTPUT_TOKENS_WARNING) {
+    logger.warn('MAX_OUTPUT_TOKENS is laag: redeneermodellen kunnen lege of afgekapte (wel gefactureerde) antwoorden geven', {
+      max_output_tokens: config.maxOutputTokens,
+    });
+  }
+  if (config.includedModels.length > 0) {
+    logger.warn('INCLUDED_MODELS is ingesteld: deze modellen krijgen voorrang op basis van JOUW verklaring dat ze inbegrepen/onbeperkt zijn. De 1min.ai-API kan dit niet bevestigen.', {
+      included_models: config.includedModels,
+    });
+  }
 
   try {
     await resolver.refresh();
@@ -41,7 +58,9 @@ async function main(): Promise<void> {
     logger.warn('Router luistert op een niet-lokaal adres. Zet hem alleen achter een eigen beveiligde laag (TLS/firewall); stel hem niet publiek open.', { host: config.host });
   }
   const server = app.listen(config.port, config.host, () =>
-    logger.info('LLM-router gestart', { host: config.host, port: config.port, fallback_enabled: !!fallback, price_sort: config.priceSort }),
+    logger.info('LLM-router gestart', {
+      host: config.host, port: config.port, fallback_enabled: !!fallback, price_sort: config.priceSort, max_output_tokens: config.maxOutputTokens,
+    }),
   );
   server.requestTimeout = config.requestTimeoutMs * 2 + 5_000;
 

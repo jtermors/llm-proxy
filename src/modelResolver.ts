@@ -20,9 +20,9 @@ function toNumber(v: unknown): number | undefined {
 }
 
 /**
- * Extracts an input price from a model entry. Pricing support on 1min.ai is unverified,
- * so several common shapes are accepted. Units may differ between shapes; they are only used
- * for relative ordering within one response.
+ * Extracts an input price from a model entry. 1min.ai's /models exposes NO price fields
+ * (observed 2026-12-05: only id/object/created/owned_by). Several common shapes are accepted so a
+ * future catalog change is detected; units are unknown and only used for relative ordering.
  */
 export function extractInputCost(entry: Record<string, unknown>): number | undefined {
   const direct = toNumber(entry.input_cost_per_token) ?? toNumber(entry.price) ?? toNumber(entry.input_price);
@@ -37,57 +37,99 @@ export function extractInputCost(entry: Record<string, unknown>): number | undef
   return undefined;
 }
 
+/** Output counterpart of extractInputCost. A bare `price`/`pricing` number is NOT treated as an output price. */
+export function extractOutputCost(entry: Record<string, unknown>): number | undefined {
+  const direct = toNumber(entry.output_cost_per_token) ?? toNumber(entry.output_price);
+  if (direct !== undefined) return direct;
+  const pricing = entry.pricing;
+  if (pricing && typeof pricing === 'object') {
+    const p = pricing as Record<string, unknown>;
+    return toNumber(p.completion) ?? toNumber(p.output) ?? toNumber(p.output_cost_per_token) ?? toNumber(p.output_price);
+  }
+  return undefined;
+}
+
+export interface ResolveOptions {
+  allowlist: string[];
+  /** Manual priority (subset of allowlist); remaining allowlist IDs follow in allowlist order. */
+  preferenceOrder?: string[];
+  /** Admin-attested included/unlimited models; always ranked first (in preference order). */
+  includedModels?: string[];
+  preferredDefault?: string;
+  priceSort?: boolean;
+  maxOutputTokens?: number;
+  priceEstimateInputTokens?: number;
+}
+
 /**
  * Pure function: intersect API models with the allowlist and order them.
  *
- * Ordering rules (deliberately conservative — never claim "cheapest" without evidence):
- * - Default: allowlist order = admin priority. This is NOT necessarily the cheapest order.
- * - Price order only if `priceSort` is true AND every available model has a parseable price.
- *   Partial pricing would mix known and unknown costs, so it falls back to allowlist order.
+ * Order (deliberately conservative — never claim "cheapest" or "unlimited" without evidence):
+ * 1. INCLUDED_MODELS that are available (admin attests the account terms include them).
+ * 2. If PRICE_SORT is on AND every remaining model has BOTH an input and an output price in /models:
+ *    ascending estimated cost = input × PRICE_ESTIMATE_INPUT_TOKENS + output × MAX_OUTPUT_TOKENS.
+ * 3. Otherwise: MODEL_PREFERENCE_ORDER, then the rest of MODEL_ALLOWLIST — a manual preference, not a price ranking.
+ * Models that are not in BOTH /models and the allowlist are never used.
  */
-export function resolveModels(
-  apiEntries: Array<Record<string, unknown>>,
-  allowlist: string[],
-  preferredDefault?: string,
-  now = Date.now(),
-  priceSort = false,
-): ResolvedModels {
+export function resolveModels(apiEntries: Array<Record<string, unknown>>, opts: ResolveOptions, now = Date.now()): ResolvedModels {
+  const { allowlist, preferenceOrder = [], includedModels = [], preferredDefault, priceSort = false } = opts;
+  const maxOut = opts.maxOutputTokens ?? 1024;
+  const refIn = opts.priceEstimateInputTokens ?? 1000;
+
   const byId = new Map<string, Record<string, unknown>>();
   for (const e of apiEntries) {
     if (typeof e.id === 'string' && e.id) byId.set(e.id, e);
   }
 
-  const models: ResolvedModel[] = [];
+  // Manual priority: preference order first, then the remaining allowlist entries.
+  const manualOrder = [...preferenceOrder.filter((id) => allowlist.includes(id)), ...allowlist.filter((id) => !preferenceOrder.includes(id))];
+
+  const available: ResolvedModel[] = [];
   const missingFromApi: string[] = [];
-  for (const id of allowlist) {
+  for (const id of manualOrder) {
     const entry = byId.get(id);
-    if (!entry) missingFromApi.push(id);
-    else models.push({ id, inputCost: extractInputCost(entry) });
+    if (!entry) {
+      missingFromApi.push(id);
+      continue;
+    }
+    const inputCost = extractInputCost(entry);
+    const outputCost = extractOutputCost(entry);
+    const estimatedCost = inputCost !== undefined && outputCost !== undefined ? inputCost * refIn + outputCost * maxOut : undefined;
+    available.push({ id, inputCost, outputCost, estimatedCost, rankReason: 'admin_preference_order' });
   }
+
+  const included = available.filter((m) => includedModels.includes(m.id));
+  included.forEach((m) => (m.rankReason = 'included_admin_verified'));
+  const rest = available.filter((m) => !includedModels.includes(m.id));
 
   let pricingUsed = false;
   let pricingNote: string | undefined;
-  if (priceSort) {
-    const priced = models.filter((m) => m.inputCost !== undefined).length;
-    if (models.length > 0 && priced === models.length) {
-      models.sort((a, b) => (a.inputCost as number) - (b.inputCost as number)); // stable
+  if (priceSort && rest.length > 0) {
+    const priced = rest.filter((m) => m.estimatedCost !== undefined).length;
+    if (priced === rest.length) {
+      rest.sort((a, b) => (a.estimatedCost as number) - (b.estimatedCost as number)); // stable
+      rest.forEach((m) => (m.rankReason = 'price_estimate'));
       pricingUsed = true;
     } else {
       pricingNote =
         priced === 0
-          ? 'PRICE_SORT staat aan, maar /models gaf geen prijsvelden; allowlist-volgorde gebruikt'
-          : `PRICE_SORT staat aan, maar slechts ${priced}/${models.length} modellen hebben een prijs; allowlist-volgorde gebruikt`;
+          ? 'PRICE_SORT staat aan, maar /models gaf geen (input- én output)prijzen; handmatige voorkeursvolgorde gebruikt'
+          : `PRICE_SORT staat aan, maar slechts ${priced}/${rest.length} modellen hebben input- én outputprijs; handmatige voorkeursvolgorde gebruikt`;
     }
   }
 
-  const defaultModel =
-    preferredDefault && models.some((m) => m.id === preferredDefault) ? preferredDefault : models[0]?.id;
+  const models = [...included, ...rest];
+  const configuredDefault = preferredDefault && models.some((m) => m.id === preferredDefault) ? preferredDefault : undefined;
+  const defaultModel = configuredDefault ?? models[0]?.id;
+  const defaultReason = configuredDefault ? 'default_model_config' : models[0]?.rankReason;
+  const base = pricingUsed ? 'price' : 'preference';
 
   return {
     models,
     defaultModel,
+    defaultReason,
     pricingUsed,
-    ordering: pricingUsed ? 'price' : 'allowlist',
+    ordering: included.length > 0 ? (`included>${base}` as const) : base,
     pricingNote,
     missingFromApi,
     fetchedAt: now,
@@ -174,20 +216,26 @@ export class ModelResolver {
 
     const resolved = resolveModels(
       entries,
-      this.config.modelAllowlist,
-      this.config.preferredDefaultModel,
+      {
+        allowlist: this.config.modelAllowlist,
+        preferenceOrder: this.config.modelPreferenceOrder,
+        includedModels: this.config.includedModels,
+        preferredDefault: this.config.preferredDefaultModel,
+        priceSort: this.config.priceSort,
+        maxOutputTokens: this.config.maxOutputTokens,
+        priceEstimateInputTokens: this.config.priceEstimateInputTokens,
+      },
       this.now(),
-      this.config.priceSort,
     );
     this.cache = resolved;
 
     this.logger.info('Modellijst bijgewerkt', {
       available: resolved.models.map((m) => m.id),
       in_allowlist_not_in_api: resolved.missingFromApi,
-      sorting: resolved.pricingUsed
-        ? 'prijs (oplopend, uit /models)'
-        : 'volgorde allowlist = beheerdersprioriteit (niet per se de goedkoopste)',
+      ordering: resolved.ordering,
+      ranking: resolved.models.map((m) => ({ id: m.id, reason: m.rankReason, estimated_cost: m.estimatedCost })),
       default_model: resolved.defaultModel,
+      default_reason: resolved.defaultReason,
     });
     if (resolved.pricingNote) this.logger.warn(resolved.pricingNote);
     if (resolved.models.length === 0) {

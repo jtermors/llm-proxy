@@ -27,8 +27,10 @@ export interface UpstreamChatRequest {
 
 export interface Usage {
   prompt_tokens?: number;
+  /** Includes reasoning tokens on 1min.ai (documented). */
   completion_tokens?: number;
   total_tokens?: number;
+  completion_tokens_details?: { reasoning_tokens?: number };
 }
 
 export interface ChatCompletionResponse {
@@ -47,19 +49,34 @@ export interface ChatProvider {
   chatCompletion(req: UpstreamChatRequest): Promise<ChatCompletionResponse>;
 }
 
+/**
+ * Why a model got its position. Never claims "cheapest" or "unlimited" on its own:
+ * - included_admin_verified: listed in INCLUDED_MODELS by the admin after checking account terms.
+ * - price_estimate: ranked by input+capped-output price from /models (only when every candidate is priced).
+ * - admin_preference_order: manual MODEL_PREFERENCE_ORDER / allowlist order (no price claim).
+ */
+export type SelectionReason = 'included_admin_verified' | 'price_estimate' | 'admin_preference_order';
+
 export interface ResolvedModel {
   id: string;
-  /** Input price per token (normalised) if the provider exposed pricing, else undefined. */
+  /** Input price per token (as exposed by /models) if present, else undefined. */
   inputCost?: number;
+  /** Output price per token (as exposed by /models) if present, else undefined. */
+  outputCost?: number;
+  /** Estimated cost for a reference request (input tokens + MAX_OUTPUT_TOKENS), only when both prices exist. */
+  estimatedCost?: number;
+  rankReason: SelectionReason;
 }
 
 export interface ResolvedModels {
   models: ResolvedModel[];
   defaultModel: string | undefined;
-  /** True only when models were actually ordered by price (PRICE_SORT on + every model priced). */
+  /** Why the default model was chosen (DEFAULT_MODEL config, or the rank reason of the first model). */
+  defaultReason?: SelectionReason | 'default_model_config';
+  /** True only when (part of) the order was determined by price. */
   pricingUsed: boolean;
   /** How the order was determined, for logs and /v1/models. */
-  ordering: 'price' | 'allowlist';
+  ordering: 'preference' | 'price' | 'included>preference' | 'included>price';
   /** Why price sorting was not applied (if requested but impossible). */
   pricingNote?: string;
   missingFromApi: string[];

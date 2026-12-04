@@ -3,9 +3,9 @@ import { randomUUID } from 'node:crypto';
 import type { Request, Response } from 'express';
 import type { Config } from '../config';
 import { classifyError, isFallbackEligible, type ErrorCategory } from '../fallback';
-import { promptPreview, type Logger } from '../logger';
+import type { Logger } from '../logger';
 import type { ModelResolver } from '../modelResolver';
-import type { ChatMessage, ChatProvider, UpstreamChatRequest } from '../types';
+import type { ChatCompletionResponse, ChatMessage, ChatProvider, UpstreamChatRequest } from '../types';
 
 export interface CompletionsDeps {
   config: Config;
@@ -16,7 +16,8 @@ export interface CompletionsDeps {
 }
 
 const ROLES = new Set(['system', 'user', 'assistant', 'tool', 'developer']);
-const MAX_MESSAGES = 500;
+// 1min.ai documents a limit of 200 messages per request (2026-12-05).
+const MAX_MESSAGES = 200;
 
 /** Sends a structured error. Never includes stack traces or upstream bodies. */
 export function sendError(res: Response, status: number, code: string, message: string, requestId?: string): void {
@@ -24,6 +25,30 @@ export function sendError(res: Response, status: number, code: string, message: 
 }
 
 class ValidationError extends Error {}
+
+/** Safe, content-free summary of a completion for logs: finish_reason + token usage only. */
+function completionSummary(result: ChatCompletionResponse): Record<string, unknown> {
+  const first = result.choices?.[0] as { finish_reason?: unknown } | undefined;
+  const u = result.usage;
+  return {
+    finish_reason: typeof first?.finish_reason === 'string' ? first.finish_reason : undefined,
+    usage: u
+      ? {
+          prompt_tokens: u.prompt_tokens,
+          completion_tokens: u.completion_tokens,
+          total_tokens: u.total_tokens,
+          reasoning_tokens: u.completion_tokens_details?.reasoning_tokens,
+        }
+      : undefined,
+  };
+}
+
+function setResultHeaders(res: Response, provider: string, model: string | undefined, selection: string, finishReason: unknown): void {
+  res.setHeader('X-Router-Provider', provider);
+  if (model) res.setHeader('X-Router-Model', model);
+  res.setHeader('X-Router-Selection', selection);
+  if (typeof finishReason === 'string') res.setHeader('X-Router-Finish-Reason', finishReason);
+}
 
 function optNumber(body: Record<string, unknown>, key: string, min: number, max: number): number | undefined {
   const v = body[key];
@@ -101,6 +126,9 @@ export function createCompletionsHandler(deps: CompletionsDeps) {
       }
       const b = body as Record<string, unknown>;
 
+      if (b.stream !== undefined && typeof b.stream !== 'boolean') {
+        return sendError(res, 400, 'invalid_request', "'stream' moet een boolean zijn.", requestId);
+      }
       if (b.stream === true) {
         return sendError(res, 501, 'streaming_not_implemented', 'Streaming wordt (nog) niet ondersteund. Gebruik stream: false.', requestId);
       }
@@ -144,47 +172,61 @@ export function createCompletionsHandler(deps: CompletionsDeps) {
       const allowed = resolved.models.map((m) => m.id);
       const requested = typeof b.model === 'string' ? b.model.trim() : undefined;
       let model: string;
+      let selection: string;
       if (requested) {
         if (!allowed.includes(requested)) {
           logger.info('Model geweigerd', { request_id: requestId, model: requested });
           return sendError(res, 400, 'model_not_allowed', `Model '${requested.slice(0, 100)}' is niet toegestaan. Toegestaan: ${allowed.join(', ') || '(geen)'}.`, requestId);
         }
         model = requested;
+        selection = 'client_requested';
       } else if (resolved.defaultModel) {
         model = resolved.defaultModel;
+        selection = resolved.defaultReason ?? 'admin_preference_order';
       } else {
         return sendError(res, 503, 'no_models_available', 'Er is momenteel geen toegestaan model beschikbaar.', requestId);
       }
 
-      const lastUser = [...messages].reverse().find((m) => m.role === 'user');
-      logger.debug('Aanvraag ontvangen', { request_id: requestId, model, prompt_preview: promptPreview(lastUser?.content) });
+      // Never log prompt content: only metadata.
+      logger.debug('Aanvraag ontvangen', { request_id: requestId, model, selection_reason: selection, messages: messages.length, max_tokens: upstream.max_tokens });
 
       const request: UpstreamChatRequest = { ...upstream, model };
       let primaryError: unknown;
       try {
         const result = await primary.chatCompletion(request);
+        const summary = completionSummary(result);
         logger.info('Aanvraag voltooid', {
-          request_id: requestId, provider: primary.name, model, status: 200, latency_ms: Date.now() - started, usage: result.usage, fallback_used: false,
+          request_id: requestId, provider: primary.name, model, selection_reason: selection, status: 200,
+          latency_ms: Date.now() - started, max_tokens: request.max_tokens, ...summary, fallback_used: false,
         });
-        res.setHeader('X-Router-Provider', primary.name);
+        if (summary.finish_reason === 'length') {
+          logger.warn('Antwoord afgekapt door outputlimiet (finish_reason=length); redeneertokens tellen mee en worden gefactureerd', {
+            request_id: requestId, model, max_tokens: request.max_tokens,
+          });
+        }
+        setResultHeaders(res, primary.name, model, selection, summary.finish_reason);
         res.status(200).json(result);
         return;
       } catch (e) {
         primaryError = e;
       }
 
-      const primaryClass = classifyError(primaryError);
-      const eligible = isFallbackEligible(primaryError, logger, requestId);
+      const primaryClass = classifyError(primaryError, config.fallbackTriggers);
+      const eligible = isFallbackEligible(primaryError, logger, requestId, config.fallbackTriggers);
 
       if (eligible && fallback) {
-        logger.warn('Fallback naar RouteLLM (extra kosten mogelijk)', { request_id: requestId, error_category: primaryClass.category });
+        logger.warn('Fallback naar RouteLLM: tweede betaalde aanvraag', {
+          request_id: requestId, error_category: primaryClass.category, fallback_trigger: primaryClass.trigger,
+        });
         try {
           const result = await fallback.chatCompletion(request);
+          const summary = completionSummary(result);
+          const fbModel = typeof result.model === 'string' ? result.model : config.routellm.model;
           logger.info('Aanvraag voltooid via fallback', {
-            request_id: requestId, provider: fallback.name, model: result.model ?? config.routellm.model, status: 200,
-            latency_ms: Date.now() - started, usage: result.usage, fallback_used: true, primary_error_category: primaryClass.category,
+            request_id: requestId, provider: fallback.name, model: fbModel, selection_reason: `fallback:${primaryClass.trigger}`, status: 200,
+            latency_ms: Date.now() - started, max_tokens: request.max_tokens, ...summary, fallback_used: true, primary_error_category: primaryClass.category,
           });
-          res.setHeader('X-Router-Provider', fallback.name);
+          setResultHeaders(res, fallback.name, fbModel, `fallback:${primaryClass.trigger}`, summary.finish_reason);
           res.status(200).json(result);
           return;
         } catch (fallbackError) {
@@ -201,7 +243,8 @@ export function createCompletionsHandler(deps: CompletionsDeps) {
 
       const status = (primaryError as { status?: number }).status;
       logger.warn('Aanvraag mislukt', {
-        request_id: requestId, provider: primary.name, model, upstream_status: status, error_category: primaryClass.category,
+        request_id: requestId, provider: primary.name, model, selection_reason: selection, upstream_status: status,
+        error_category: primaryClass.category, fallback_trigger: primaryClass.trigger, fallback_eligible: eligible,
         latency_ms: Date.now() - started, fallback_used: false, fallback_configured: !!fallback,
       });
       const mapped = mapFinalError(primaryClass.category, status);

@@ -42,8 +42,8 @@ export async function postChatCompletion(opts: HttpCallOptions, body: UpstreamCh
     try {
       text = await res.text();
     } catch (e) {
-      // Headers arrived but the body did not complete: the response had started.
-      throw new ProviderError(opts.provider, isAbortError(e) ? 'timeout' : 'network', res.status, undefined, true);
+      // Headers arrived but the body did not complete (aborted/broken connection): never retried elsewhere.
+      throw new ProviderError(opts.provider, isAbortError(e) ? 'timeout' : 'stream_incomplete', res.status, undefined, true);
     }
 
     if (!res.ok) {
@@ -69,4 +69,4 @@ export async function postChatCompletion(opts: HttpCallOptions, body: UpstreamCh
  * - Forward `data:` chunks as they arrive.
  * - Only treat the stream as complete when `data: [DONE]` is received; otherwise raise
  *   ProviderError(kind 'stream_incomplete', responseStarted=true) — never fall back once bytes were sent.
- * - Verify first whether 1min.ai's OpenAI-compatible endpoint supports SSE (see UNVERIFIED.md). */
+ * - 1min.ai documents SSE with a final `data: [DONE]`; a stream without it must be treated as incomplete. */

@@ -6,6 +6,21 @@ export const ONEMIN_BASE_URL = 'https://api.1min.ai/openai/v1';
 /** Conservative model-ID syntax check; real availability is verified against GET /models at runtime. */
 const MODEL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 const MIN_TOKEN_LENGTH = 32;
+/** 1min.ai rejects (does not reduce) output limits above 32,768 tokens (docs, verified 2026-12-05). */
+export const ONEMIN_MAX_OUTPUT_TOKENS = 32_768;
+/** Below this, reasoning models (e.g. glm-5.3-flash, deepseek-flash) often return empty/truncated (yet charged) answers. */
+export const LOW_OUTPUT_TOKENS_WARNING = 256;
+
+/**
+ * Conditions under which a failed 1min.ai request may be retried ONCE at RouteLLM.
+ * - insufficient_quota: HTTP 429 with error.code "insufficient_quota" — documented by 1min.ai (2026-12-05).
+ * - http_402: HTTP 402 — NOT documented by 1min.ai's OpenAI-compatible API.
+ * - quota_text_429: HTTP 429 whose body only mentions credit/quota/balance (no code) — NOT documented.
+ * - gateway_5xx: HTTP 502/503/504 — NOT documented as "temporary outage, not charged".
+ */
+export const FALLBACK_TRIGGERS = ['insufficient_quota', 'http_402', 'quota_text_429', 'gateway_5xx'] as const;
+export type FallbackTrigger = (typeof FALLBACK_TRIGGERS)[number];
+export const VERIFIED_FALLBACK_TRIGGERS: readonly FallbackTrigger[] = ['insufficient_quota'];
 
 export interface Config {
   port: number;
@@ -20,6 +35,14 @@ export interface Config {
   modelAllowlist: string[];
   /** Optional admin preference; must survive intersection with /models to be used. */
   preferredDefaultModel?: string;
+  /** Manual priority (subset of allowlist). Missing allowlist entries are appended in allowlist order. */
+  modelPreferenceOrder: string[];
+  /** Admin-attested included/unlimited models (subset of allowlist). Not verifiable via the 1min.ai API. */
+  includedModels: string[];
+  /** Reference input size used only for price-based ranking estimates. */
+  priceEstimateInputTokens: number;
+  /** Which classified failures may trigger the (paid) fallback. Only used when RouteLLM is enabled. */
+  fallbackTriggers: FallbackTrigger[];
   maxOutputTokens: number;
   modelCacheTtlSeconds: number;
   maxRequestBodyBytes: number;
@@ -67,6 +90,13 @@ function parseIntInRange(
   return n;
 }
 
+function parseList(value: string | undefined): string[] {
+  return (value ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s, i, arr) => s.length > 0 && arr.indexOf(s) === i);
+}
+
 function isHttpsUrl(value: string): boolean {
   try {
     const u = new URL(value);
@@ -109,15 +139,30 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   }
 
   // No built-in default: model IDs must come from the admin after checking `npm run models`.
-  const allowlist = (env.MODEL_ALLOWLIST ?? '')
-    .split(',')
-    .map((s) => s.trim())
-    .filter((s, i, arr) => s.length > 0 && arr.indexOf(s) === i);
+  const allowlist = parseList(env.MODEL_ALLOWLIST);
   if (allowlist.length === 0) {
     problems.push("MODEL_ALLOWLIST ontbreekt of is leeg (vereist). Draai 'npm run models' om de echte ID's bij 1min.ai te zien");
   }
   const badIds = allowlist.filter((id) => !MODEL_ID_PATTERN.test(id));
   if (badIds.length > 0) problems.push(`MODEL_ALLOWLIST bevat ongeldige model-ID's: ${badIds.join(', ')}`);
+  const placeholderIds = allowlist.filter((id) => PLACEHOLDER_PATTERN.test(id));
+  if (placeholderIds.length > 0) problems.push(`MODEL_ALLOWLIST bevat voorbeeldwaarden: ${placeholderIds.join(', ')}`);
+
+  const subsetOfAllowlist = (name: string, ids: string[]): string[] => {
+    const outside = ids.filter((id) => !allowlist.includes(id));
+    if (outside.length > 0) problems.push(`${name} bevat ID's die niet in MODEL_ALLOWLIST staan: ${outside.join(', ')}`);
+    return ids;
+  };
+  const modelPreferenceOrder = subsetOfAllowlist('MODEL_PREFERENCE_ORDER', parseList(env.MODEL_PREFERENCE_ORDER));
+  const includedModels = subsetOfAllowlist('INCLUDED_MODELS', parseList(env.INCLUDED_MODELS));
+
+  const triggerList = env.FALLBACK_TRIGGERS === undefined || env.FALLBACK_TRIGGERS.trim() === ''
+    ? [...VERIFIED_FALLBACK_TRIGGERS]
+    : parseList(env.FALLBACK_TRIGGERS);
+  const badTriggers = triggerList.filter((t) => !(FALLBACK_TRIGGERS as readonly string[]).includes(t));
+  if (badTriggers.length > 0) {
+    problems.push(`FALLBACK_TRIGGERS bevat onbekende waarden: ${badTriggers.join(', ')} (toegestaan: ${FALLBACK_TRIGGERS.join(', ')})`);
+  }
 
   const proxyAuthToken = env.PROXY_AUTH_TOKEN?.trim() ?? '';
   if (!proxyAuthToken) problems.push('PROXY_AUTH_TOKEN ontbreekt (vereist; clients sturen dit als Bearer-token)');
@@ -153,7 +198,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     routellm,
     modelAllowlist: allowlist,
     preferredDefaultModel: preferred || undefined,
-    maxOutputTokens: parseIntInRange('MAX_OUTPUT_TOKENS', env.MAX_OUTPUT_TOKENS, 2048, 1, 1_000_000, problems),
+    modelPreferenceOrder,
+    includedModels,
+    priceEstimateInputTokens: parseIntInRange('PRICE_ESTIMATE_INPUT_TOKENS', env.PRICE_ESTIMATE_INPUT_TOKENS, 1000, 1, 10_000_000, problems),
+    fallbackTriggers: triggerList.filter((t): t is FallbackTrigger => (FALLBACK_TRIGGERS as readonly string[]).includes(t)),
+    // Conservative default (1024) that still leaves room for reasoning tokens; hard upper bound = 1min.ai's documented cap.
+    maxOutputTokens: parseIntInRange('MAX_OUTPUT_TOKENS', env.MAX_OUTPUT_TOKENS, 1024, 16, ONEMIN_MAX_OUTPUT_TOKENS, problems),
     modelCacheTtlSeconds: parseIntInRange('MODEL_CACHE_TTL_SECONDS', env.MODEL_CACHE_TTL_SECONDS, 300, 1, 86_400, problems),
     maxRequestBodyBytes: parseIntInRange('MAX_REQUEST_BODY_BYTES', env.MAX_REQUEST_BODY_BYTES, 65_536, 1024, 10_485_760, problems),
     requestTimeoutMs: parseIntInRange('REQUEST_TIMEOUT_MS', env.REQUEST_TIMEOUT_MS, 30_000, 1, 600_000, problems),

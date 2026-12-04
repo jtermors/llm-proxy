@@ -1,4 +1,4 @@
-// Structured JSON logger. Never logs API keys, Authorization headers or full prompt content.
+// Structured JSON logger. Callers log metadata only (never prompt/answer content); keys and tokens are redacted.
 import type { LogLevel } from './types';
 
 const ORDER: Record<LogLevel, number> = { debug: 10, info: 20, warn: 30, error: 40, silent: 100 };
@@ -6,19 +6,11 @@ const ORDER: Record<LogLevel, number> = { debug: 10, info: 20, warn: 30, error: 
 /** Keys whose values are always redacted, wherever they appear in a log record. */
 const SENSITIVE_KEY = /^(authorization|api[_-]?key|apikey|x-api-key|password|secret|cookie|set-cookie)$/i;
 
-export const PROMPT_PREVIEW_CHARS = 50;
-
 export interface Logger {
   debug(msg: string, fields?: Record<string, unknown>): void;
   info(msg: string, fields?: Record<string, unknown>): void;
   warn(msg: string, fields?: Record<string, unknown>): void;
   error(msg: string, fields?: Record<string, unknown>): void;
-}
-
-/** Truncates prompt text for logging (max 50 chars). */
-export function promptPreview(text: unknown): string | undefined {
-  if (typeof text !== 'string') return undefined;
-  return text.length > PROMPT_PREVIEW_CHARS ? `${text.slice(0, PROMPT_PREVIEW_CHARS)}…` : text;
 }
 
 export function createLogger(

@@ -49,8 +49,9 @@ export function createApp(deps: CompletionsDeps): express.Express {
       const r = await resolver.getModels();
       res.json({
         object: 'list',
-        data: r.models.map((m) => ({ id: m.id, object: 'model' })),
+        data: r.models.map((m) => ({ id: m.id, object: 'model', rank_reason: m.rankReason })),
         default_model: r.defaultModel,
+        default_reason: r.defaultReason,
         ordering: r.ordering,
       });
     } catch {
