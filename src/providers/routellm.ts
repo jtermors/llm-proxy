@@ -2,7 +2,7 @@
 import type { Config, FallbackTrigger } from '../config';
 import { classifyOpenAiCompatibleError } from '../fallback';
 import type { ChatCompletionResponse, FetchLike, UpstreamChatRequest } from '../types';
-import { fetchModelEntries, postChatCompletion } from './http';
+import { fetchModelEntries, openChatCompletionStream, postChatCompletion } from './http';
 import { NO_CAPABILITY_LIMITS, type LlmProvider } from './types';
 
 /** Returns undefined when fallback is disabled, so it can never be called by accident. */
@@ -20,6 +20,13 @@ export function createRouteLlmProvider(config: Config, fetchImpl: FetchLike = gl
     modelCapabilities: () => NO_CAPABILITY_LIMITS,
     chatCompletion(req: UpstreamChatRequest): Promise<ChatCompletionResponse> {
       return postChatCompletion(
+        { provider: 'routellm', baseUrl, apiKey, timeoutMs: config.requestTimeoutMs, fetchImpl },
+        // The fallback always uses the configured RouteLLM model, never a client- or 1min.ai-chosen ID.
+        { ...req, model, max_tokens: Math.min(req.max_tokens, config.maxOutputTokens) },
+      );
+    },
+    chatCompletionStream(req: UpstreamChatRequest): Promise<Response> {
+      return openChatCompletionStream(
         { provider: 'routellm', baseUrl, apiKey, timeoutMs: config.requestTimeoutMs, fetchImpl },
         // The fallback always uses the configured RouteLLM model, never a client- or 1min.ai-chosen ID.
         { ...req, model, max_tokens: Math.min(req.max_tokens, config.maxOutputTokens) },
