@@ -6,9 +6,12 @@ export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>
 
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant' | 'tool' | 'developer';
-  content: string | unknown[];
+  // string, OpenAI multimodal content-part array, or null (an assistant turn that only carries tool_calls).
+  content: string | unknown[] | null;
   name?: string;
   tool_call_id?: string;
+  /** Assistant tool/function-call requests, forwarded verbatim (OpenAI-compatible). */
+  tool_calls?: unknown[];
 }
 
 /** Sanitised request body that is actually sent upstream (whitelisted fields only). */
@@ -22,7 +25,17 @@ export interface UpstreamChatRequest {
   presence_penalty?: number;
   frequency_penalty?: number;
   user?: string;
-  stream?: false;
+  stream?: boolean;
+  /** OpenAI tool/function-calling definitions, forwarded verbatim. */
+  tools?: unknown[];
+  /** 'none' | 'auto' | 'required' | { type:'function', function:{name} }, forwarded verbatim. */
+  tool_choice?: unknown;
+  /** Structured-output / JSON-mode directive, forwarded verbatim. */
+  response_format?: unknown;
+  /** Whether the model may emit tool calls in parallel, forwarded verbatim. */
+  parallel_tool_calls?: boolean;
+  /** Reasoning effort for OpenAI reasoning models (gpt-5/o3). Forwarded only to reasoning-capable models; stripped otherwise. */
+  reasoning_effort?: 'minimal' | 'low' | 'medium' | 'high';
 }
 
 export interface Usage {
