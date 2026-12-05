@@ -51,6 +51,13 @@ export interface LlmProvider {
   modelCapabilities(modelId: string): ModelCapabilities;
   /** Non-streaming chat completion in the shared OpenAI Chat Completions subset. Single attempt. */
   chatCompletion(request: UpstreamChatRequest): Promise<ChatCompletionResponse>;
+  /**
+   * Streaming chat completion (OpenAI-compatible SSE). Resolves to the raw upstream Response once the
+   * headers have arrived and the status is 2xx, so the caller can pipe its body straight through.
+   * Throws a ProviderError BEFORE any bytes are sent when the upstream rejects the request or the
+   * connection fails, allowing the caller to return a normal JSON error / fall back. Single attempt.
+   */
+  chatCompletionStream(request: UpstreamChatRequest): Promise<Response>;
   classifyError(error: unknown, enabledTriggers: readonly FallbackTrigger[]): ClassifiedProviderError;
   /**
    * Optional, only for providers that expose reliable, machine-readable pricing / entitlements.
