@@ -50,6 +50,12 @@ export interface Config {
   modelMaxOutputTokens: Record<string, number>;
   /** Ordered candidate models per task type (subsets of the allowlist). */
   taskPreferences: Record<TaskType, string[]>;
+  /** Allowlisted models able to accept image/PDF (multimodal) input; first available is used when a request carries non-text content. */
+  visionModels: string[];
+  /** Allowlisted models that accept `reasoning_effort` (OpenAI reasoning models: gpt-5/o3). For all other models reasoning_effort is stripped (they reject it with HTTP 400). */
+  reasoningModels: string[];
+  /** Web search (native 1min.ai grounding) defaults, applied when a request enables web search. */
+  webSearch: { numOfSite: number; maxWord: number };
   /** Sort by price only when the admin opts in AND every available model carries a price. */
   priceSort: boolean;
   onemin: { apiKey: string; baseUrl: string };
@@ -73,6 +79,13 @@ export interface Config {
   showCostWarning: boolean;
   trustProxy: boolean | number | string;
   rateLimitPerMinute: number;
+  /** When true, GET /models offers the virtual "auto" alias and the chat endpoint resolves it server-side. */
+  autoModelEnabled: boolean;
+  /** The virtual alias name clients configure once (default "auto"). Must NOT collide with a real allowlisted model. */
+  autoModelName: string;
+  /** Heuristic thresholds that classify an "auto" request as 'complex' (vs 'simple') when no X-Router-Task is given. */
+  autoComplexCharThreshold: number;
+  autoComplexMessageCount: number;
 }
 
 export class ConfigError extends Error {
@@ -198,6 +211,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   };
   const modelPreferenceOrder = subsetOfAllowlist('MODEL_PREFERENCE_ORDER', parseList(env.MODEL_PREFERENCE_ORDER));
   const includedModels = subsetOfAllowlist('INCLUDED_MODELS', parseList(env.INCLUDED_MODELS));
+  const visionModels = subsetOfAllowlist('VISION_MODELS', parseList(env.VISION_MODELS));
+  const reasoningModels = subsetOfAllowlist('REASONING_MODELS', parseList(env.REASONING_MODELS));
 
   const triggerList = env.FALLBACK_TRIGGERS === undefined || env.FALLBACK_TRIGGERS.trim() === ''
     ? [...VERIFIED_FALLBACK_TRIGGERS]
@@ -281,6 +296,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     if (!ok) problems.push(`CORS_ORIGINS-item "${o}" is geen exacte origin (bijv. https://app.example.nl; geen '*', pad of slash aan het eind)`);
   }
 
+  // Virtual "auto" alias name: syntactically valid and must not shadow a real allowlisted model id.
+  const autoModelName = env.AUTO_MODEL_NAME?.trim() || 'auto';
+  if (!MODEL_ID_PATTERN.test(autoModelName)) problems.push(`AUTO_MODEL_NAME "${autoModelName}" is geen geldige model-ID`);
+  if (allowlist.includes(autoModelName)) {
+    problems.push(`AUTO_MODEL_NAME "${autoModelName}" mag niet in MODEL_ALLOWLIST staan (de alias zou met een echt model botsen)`);
+  }
+
   const host = env.HOST?.trim() || '127.0.0.1';
 
   const logLevel = (env.LOG_LEVEL?.trim().toLowerCase() || 'info') as LogLevel;
@@ -311,6 +333,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     verifiedPrices,
     modelMaxOutputTokens: {},
     taskPreferences,
+    visionModels,
+    reasoningModels,
+    webSearch: {
+      numOfSite: parseIntInRange('WEB_SEARCH_NUM_SITES', env.WEB_SEARCH_NUM_SITES, 3, 1, 10, problems),
+      maxWord: parseIntInRange('WEB_SEARCH_MAX_WORDS', env.WEB_SEARCH_MAX_WORDS, 1000, 100, 10_000, problems),
+    },
     priceSort: bool('PRICE_SORT', false),
     onemin: { apiKey: oneminKey, baseUrl: ONEMIN_BASE_URL },
     routellm,
@@ -329,6 +357,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     showCostWarning: bool('SHOW_COST_WARNING', true),
     trustProxy,
     rateLimitPerMinute: parseIntInRange('RATE_LIMIT_PER_MINUTE', env.RATE_LIMIT_PER_MINUTE, 60, 0, 100_000, problems),
+    autoModelEnabled: bool('AUTO_MODEL_ENABLED', true),
+    autoModelName,
+    autoComplexCharThreshold: parseIntInRange('AUTO_COMPLEX_CHAR_THRESHOLD', env.AUTO_COMPLEX_CHAR_THRESHOLD, 6_000, 1, 10_000_000, problems),
+    autoComplexMessageCount: parseIntInRange('AUTO_COMPLEX_MESSAGE_COUNT', env.AUTO_COMPLEX_MESSAGE_COUNT, 10, 1, 1_000, problems),
   };
 
   // Per-model output limits: MODEL_MAX_OUTPUT_TOKENS=id:n,...  (each n in 16..MAX_OUTPUT_TOKENS).
