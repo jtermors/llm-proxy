@@ -40,6 +40,13 @@ export function buildAdminStatus(config: Config, catalog: CatalogStatus, fallbac
       checked_at: config.includedModelsCheckedAt ?? null,
     },
     fallback: { enabled: fallbackActive, triggers: fallbackActive ? config.fallbackTriggers : [] },
+    auto_model: {
+      enabled: config.autoModelEnabled,
+      alias: config.autoModelName,
+      recommended: config.autoModelEnabled ? config.autoModelName : (r?.defaultModel ?? null),
+      heuristic: { complex_char_threshold: config.autoComplexCharThreshold, complex_message_count: config.autoComplexMessageCount },
+      note: 'auto is een virtuele routeralias, geen echt model; de keuze gebruikt alleen serverconfiguratie.',
+    },
     limits: { max_concurrency: config.maxConcurrency, rate_limit_per_minute: config.rateLimitPerMinute, max_request_body_bytes: config.maxRequestBodyBytes },
   };
 }

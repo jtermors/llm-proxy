@@ -2,7 +2,7 @@
 import type { Config, FallbackTrigger } from '../config';
 import { classifyOpenAiCompatibleError } from '../fallback';
 import type { ChatCompletionResponse, FetchLike, UpstreamChatRequest } from '../types';
-import { fetchModelEntries, postChatCompletion } from './http';
+import { fetchModelEntries, openChatCompletionStream, postChatCompletion } from './http';
 import { NO_CAPABILITY_LIMITS, SAMPLING_PARAMS, type LlmProvider, type ModelCapabilities } from './types';
 
 /**
@@ -33,6 +33,12 @@ export function createOneMinProvider(config: Config, fetchImpl: FetchLike = glob
     modelCapabilities: oneMinModelCapabilities,
     chatCompletion(req: UpstreamChatRequest): Promise<ChatCompletionResponse> {
       return postChatCompletion(
+        { provider: 'onemin', baseUrl, apiKey, timeoutMs: config.requestTimeoutMs, fetchImpl },
+        { ...req, max_tokens: Math.min(req.max_tokens, config.maxOutputTokens) },
+      );
+    },
+    chatCompletionStream(req: UpstreamChatRequest): Promise<Response> {
+      return openChatCompletionStream(
         { provider: 'onemin', baseUrl, apiKey, timeoutMs: config.requestTimeoutMs, fetchImpl },
         { ...req, max_tokens: Math.min(req.max_tokens, config.maxOutputTokens) },
       );

@@ -108,8 +108,49 @@ export async function fetchModelEntries(
   return list.filter((e): e is Record<string, unknown> => !!e && typeof e === 'object');
 }
 
-/* TODO(streaming): SSE support.
- * - Forward `data:` chunks as they arrive.
- * - Only treat the stream as complete when `data: [DONE]` is received; otherwise raise
- *   ProviderError(kind 'stream_incomplete', responseStarted=true) — never fall back once bytes were sent.
- * - 1min.ai documents SSE with a final `data: [DONE]`; a stream without it must be treated as incomplete. */
+/**
+ * Opens an OpenAI-compatible streaming (SSE) chat completion. Single attempt, no retries.
+ * Returns the raw upstream Response (status 2xx, body present) so the caller can pipe `res.body`
+ * straight to the client. Throws a ProviderError BEFORE any bytes reach the client when the upstream
+ * rejects the request (non-2xx, with the error body) or the connection fails — so the caller can still
+ * send a JSON error or fall back. The connection-establishment timeout is cleared once the response
+ * headers arrive; the open stream itself is then bounded by the upstream, not by this timer.
+ */
+export async function openChatCompletionStream(opts: HttpCallOptions, body: UpstreamChatRequest): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), opts.timeoutMs);
+  try {
+    let res: Response;
+    try {
+      res = await opts.fetchImpl(`${opts.baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+          Authorization: `Bearer ${opts.apiKey}`,
+        },
+        body: JSON.stringify({ ...body, stream: true }),
+        signal: controller.signal,
+        redirect: 'error',
+      });
+    } catch (e) {
+      throw new ProviderError(opts.provider, isAbortError(e) ? 'timeout' : 'network');
+    }
+
+    if (!res.ok) {
+      let text = '';
+      try {
+        text = await res.text();
+      } catch {
+        /* ignore: we only need a best-effort error body */
+      }
+      throw new ProviderError(opts.provider, 'http', res.status, text.slice(0, MAX_ERROR_BODY_CHARS));
+    }
+    if (!res.body) {
+      throw new ProviderError(opts.provider, 'invalid_response', res.status);
+    }
+    return res;
+  } finally {
+    clearTimeout(timer);
+  }
+}
